@@ -41,7 +41,7 @@ const userTypeDefs = `#graphql
         username: String!
         name: String!
         # company_initials: String!
-        premises_location: String!
+        premises_location: String
         phone_number: String
         password: String!
         email: String
@@ -92,7 +92,6 @@ const userTypeDefs = `#graphql
         resetPassword(id: String!, newPassword: String!): UserResponse!
         resetPasswordWithToken(token: String!, newPassword: String!): UserResponse!
         deleteUser(user_id: String!): UserResponse
-        deleteDuAgent(user_id: String!): UserResponse
         deleteAccount(password: String!): UserResponse!
     }
 `;

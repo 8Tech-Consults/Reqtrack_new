@@ -7,6 +7,22 @@ export const GET_PROGRAMS = gql`
       name
       description
       budgetAmount
+      budgetTotal
+      accountedTotal
+      currentRevision
+      currentRevisionLabel
+      revisionTotals {
+        revision
+        label
+        isCurrent
+        totalAmount
+        recordedLines
+        budgetAmount
+        startedAt
+        startedByName
+        note
+        source
+      }
       programManagerId
       programManagerName
       status
@@ -33,10 +49,29 @@ export const GET_PROGRAMS = gql`
               units
               totalAmount
               sortOrder
+              revisions {
+                revision
+                label
+                quantity
+                frequency
+                unitPrice
+                units
+                totalAmount
+                hasBreakdown
+              }
             }
           }
         }
       }
+    }
+  }
+`;
+
+export const START_BUDGET_REVISION = gql`
+  mutation StartBudgetRevision($programId: ID!, $budgetAmount: Float!, $note: String) {
+    startBudgetRevision(programId: $programId, budgetAmount: $budgetAmount, note: $note) {
+      success
+      message
     }
   }
 `;
@@ -104,6 +139,33 @@ export type ProgramBudgetLine = {
   units: string;
   totalAmount: number;
   sortOrder: number;
+  /** Frozen figures of earlier review stages; the fields above are the current stage. */
+  revisions?: ProgramBudgetLineRevision[] | null;
+};
+
+export type ProgramBudgetLineRevision = {
+  revision: number;
+  label: string;
+  quantity?: number | null;
+  frequency?: number | null;
+  unitPrice?: number | null;
+  units?: string | null;
+  totalAmount: number;
+  hasBreakdown: boolean;
+};
+
+export type ProgramRevisionTotal = {
+  revision: number;
+  label: string;
+  isCurrent: boolean;
+  totalAmount: number;
+  recordedLines: number;
+  /** Program budget amount set for this stage. */
+  budgetAmount?: number | null;
+  startedAt?: string | null;
+  startedByName?: string | null;
+  note?: string | null;
+  source?: string | null;
 };
 
 export type ProgramActivity = {
@@ -132,6 +194,13 @@ export type ProgramRecord = {
   name: string;
   description?: string | null;
   budgetAmount: number;
+  /** Sum of the current (latest review) budget lines. */
+  budgetTotal?: number | null;
+  /** Total accounted for in submitted accountabilities on this program's requisitions. */
+  accountedTotal?: number | null;
+  currentRevision?: number | null;
+  currentRevisionLabel?: string | null;
+  revisionTotals?: ProgramRevisionTotal[] | null;
   programManagerId?: string | null;
   programManagerName?: string | null;
   status: string;
@@ -167,6 +236,13 @@ export const UPLOAD_PROGRAM_BUDGET = gql`
       unchangedBudgetLines
       errors
       warnings
+      revisionChange {
+        from
+        fromLabel
+        to
+        toLabel
+      }
+      historyValuesImported
     }
   }
 `;
@@ -198,6 +274,8 @@ export type ProgramBudgetUploadResult = {
   unchangedBudgetLines?: number | null;
   errors?: string[] | null;
   warnings?: string[] | null;
+  revisionChange?: { from: number; fromLabel: string; to: number; toLabel: string } | null;
+  historyValuesImported?: number | null;
 };
 
 export const CREATE_PROGRAM_BUDGET_LINE = gql`

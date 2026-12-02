@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, MoreVertical, Pencil, Trash2, Upload, X } from 'lucide-react';
+import { ChevronRight, History, MoreVertical, Pencil, Trash2, Upload, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useMutation, useQuery } from '@apollo/client/react';
 import { Container } from '@/components/container';
@@ -28,11 +28,13 @@ import {
   DELETE_PROGRAM,
   GET_PROGRAM_MANAGERS,
   GET_PROGRAMS,
+  ProgramBudgetLine,
   ProgramManager,
   ProgramRecord,
   ProgramBudgetUploadChange,
   ProgramBudgetUploadResult,
   SAVE_PROGRAM_STRUCTURE,
+  START_BUDGET_REVISION,
   UPLOAD_PROGRAM_BUDGET
 } from '@/gql/programs';
 
@@ -95,6 +97,94 @@ const BudgetLinePreviewRow = ({ change }: { change: ProgramBudgetUploadChange })
 
 const makeId = (prefix: string) => `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 const cloneProgram = (program: ProgramRecord): ProgramRecord => structuredClone(program);
+
+const REVISION_LABELS = ['Original', 'Revision I', 'Revision II'];
+const MAX_REVISION = REVISION_LABELS.length - 1;
+const revisionLabel = (revision: number) => REVISION_LABELS[revision] || `Revision ${revision}`;
+
+// A budget line's figures in earlier review stages, next to its current figures.
+const BudgetLineHistory = ({ line, currentRevision }: { line: ProgramBudgetLine; currentRevision: number }) => {
+  const [open, setOpen] = useState(false);
+  const history = [...(line.revisions || [])].sort((a, b) => a.revision - b.revision);
+
+  if (currentRevision === 0) return null;
+  if (!history.length) {
+    return (
+      <p className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+        New in {revisionLabel(currentRevision)}
+      </p>
+    );
+  }
+
+  const previous = history[history.length - 1];
+  const change = Number(line.totalAmount || 0) - Number(previous.totalAmount || 0);
+
+  return (
+    <div className="mt-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2">
+      <button
+        type="button"
+        className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-left text-[11px] text-slate-500"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+      >
+        <History size={12} className="shrink-0 text-slate-400" />
+        {history.map((entry) => (
+          <span key={entry.revision}>
+            {entry.label}: <strong className="font-semibold text-slate-600">{formatMoney(entry.totalAmount)}</strong>
+          </span>
+        ))}
+        <span>
+          {revisionLabel(currentRevision)} (current):{' '}
+          <strong className="font-semibold text-[#172550]">{formatMoney(line.totalAmount)}</strong>
+        </span>
+        {Math.abs(change) >= 1 && (
+          <span className={clsx('font-semibold', change > 0 ? 'text-amber-700' : 'text-emerald-700')}>
+            {change > 0 ? '+' : '−'}
+            {formatMoney(Math.abs(change))} vs {previous.label}
+          </span>
+        )}
+        <ChevronRight size={12} className={clsx('ml-auto shrink-0 transition-transform', open && 'rotate-90')} />
+      </button>
+      {open && (
+        <table className="mt-2 w-full text-[11px]">
+          <thead>
+            <tr className="text-left text-slate-400">
+              <th className="py-1 pr-2 font-semibold">Stage</th>
+              <th className="py-1 pr-2 font-semibold">Unit cost</th>
+              <th className="py-1 pr-2 font-semibold">Qty</th>
+              <th className="py-1 pr-2 font-semibold">Freq</th>
+              <th className="py-1 text-right font-semibold">Total</th>
+            </tr>
+          </thead>
+          <tbody className="text-slate-600">
+            {history.map((entry) => (
+              <tr key={entry.revision} className="border-t border-slate-100">
+                <td className="py-1 pr-2">{entry.label}</td>
+                {entry.hasBreakdown ? (
+                  <>
+                    <td className="py-1 pr-2">{formatMoney(Number(entry.unitPrice || 0))}</td>
+                    <td className="py-1 pr-2">{entry.quantity}</td>
+                    <td className="py-1 pr-2">{entry.frequency}</td>
+                  </>
+                ) : (
+                  <td className="py-1 pr-2 italic text-slate-400" colSpan={3}>Total only (from budget workbook)</td>
+                )}
+                <td className="py-1 text-right font-semibold">{formatMoney(entry.totalAmount)}</td>
+              </tr>
+            ))}
+            <tr className="border-t border-slate-200 font-semibold text-[#172550]">
+              <td className="py-1 pr-2">{revisionLabel(currentRevision)} (current)</td>
+              <td className="py-1 pr-2">{formatMoney(line.unitPrice)}</td>
+              <td className="py-1 pr-2">{line.quantity}</td>
+              <td className="py-1 pr-2">{line.frequency}</td>
+              <td className="py-1 text-right">{formatMoney(line.totalAmount)}</td>
+            </tr>
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+};
 
 type BudgetLineDraft = {
   outcomeId: string;
@@ -173,6 +263,8 @@ export const ProjectsPage = () => {
       permissions.can_manage_roles
   );
 
+  const canStartRevision = Boolean(permissions.can_manage_programs || permissions.can_enter_budget);
+
   const { loading, error, data, refetch } = useQuery<{ programs: ProgramRecord[] }>(GET_PROGRAMS, {
     fetchPolicy: 'network-only'
   });
@@ -203,8 +295,19 @@ export const ProjectsPage = () => {
     { programId: string; file: File; dryRun?: boolean }
   >(UPLOAD_PROGRAM_BUDGET);
 
+  const [startBudgetRevision, { loading: startingRevision }] = useMutation<
+    { startBudgetRevision: { success: boolean; message: string } },
+    { programId: string; budgetAmount: number; note?: string | null }
+  >(START_BUDGET_REVISION, {
+    refetchQueries: [{ query: GET_PROGRAMS }],
+    awaitRefetchQueries: true
+  });
+
   const programs = data?.programs || [];
   const managers = managerData?.programManagers || [];
+  const [revisionDialogOpen, setRevisionDialogOpen] = useState(false);
+  const [revisionNote, setRevisionNote] = useState('');
+  const [revisionBudget, setRevisionBudget] = useState('');
 
   const [selectedProgramId, setSelectedProgramId] = useState('');
   const [draftProgram, setDraftProgram] = useState<ProgramRecord | null>(null);
@@ -274,6 +377,42 @@ export const ProjectsPage = () => {
   }, [programs, selectedProgramId]);
 
   const selectedProgram = draftProgram;
+  // Budget review stage. Budget lines always hold the current stage's figures,
+  // so every total below (including unsaved edits) is the latest review.
+  const currentRevision = Number(selectedProgram?.currentRevision || 0);
+  const currentBudgetTotal = (selectedProgram?.outcomes || []).reduce((sum, outcome) => sum + outcomeTotal(outcome), 0);
+  const hasBudgetLines = (selectedProgram?.outcomes || []).some((outcome) =>
+    outcome.outputs.some((output) => output.activities.some((activity) => activity.budgetLines.length > 0))
+  );
+  // Program budget at the latest review (reviewed together with the lines), falling
+  // back to the budget lines' total when no program budget was set.
+  const programBudget = Number(selectedProgram?.budgetAmount || 0) > 0
+    ? Number(selectedProgram?.budgetAmount || 0)
+    : currentBudgetTotal;
+  // Remaining = program budget - what has been accounted for in accountabilities.
+  const remainingBudget = programBudget - Number(selectedProgram?.accountedTotal || 0);
+
+  const handleStartRevision = async () => {
+    if (!selectedProgram) return;
+    if (structureDirty) {
+      toast.error('Save your changes first, so they are kept as the current stage.');
+      return;
+    }
+    const newBudget = Number(revisionBudget.replace(/,/g, ''));
+    if (revisionBudget.trim() === '' || !Number.isFinite(newBudget) || newBudget < 0) {
+      toast.error(`Enter the ${revisionLabel(currentRevision + 1)} program budget.`);
+      return;
+    }
+    try {
+      const result = await startBudgetRevision({
+        variables: { programId: selectedProgram.id, budgetAmount: newBudget, note: revisionNote.trim() || null }
+      });
+      toast.success(result.data?.startBudgetRevision.message || 'Budget review started.');
+      setRevisionDialogOpen(false);
+    } catch (startError) {
+      toast.error(startError instanceof Error ? startError.message : 'Failed to start the budget review.');
+    }
+  };
   // Admin-type programs store their activities under one hidden outcome/output
   // pair created by the server at program creation time; the UI never shows
   // that pair, it just reads/writes through it.
@@ -904,33 +1043,89 @@ export const ProjectsPage = () => {
                           </button>
                         )}
                       </div>
-                      {canManagePrograms && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-light shrink-0 gap-1.5"
-                          onClick={() => setBudgetUploadSheetOpen(true)}
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#e9f8fc] px-2.5 py-1 text-[11px] font-bold text-[#227f9e]"
+                          title="Budget review stage. All totals use this stage's figures."
                         >
-                          <Upload size={14} />
-                          Import budget
-                        </button>
-                      )}
+                          <History size={12} />
+                          {revisionLabel(currentRevision)}
+                        </span>
+                        {canStartRevision && currentRevision < MAX_REVISION && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-light gap-1.5"
+                            onClick={() => {
+                              setRevisionNote('');
+                              setRevisionBudget(String(Number(selectedProgram.budgetAmount || 0)));
+                              setRevisionDialogOpen(true);
+                            }}
+                          >
+                            Start {revisionLabel(currentRevision + 1)}
+                          </button>
+                        )}
+                        {canManagePrograms && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-light gap-1.5"
+                            onClick={() => setBudgetUploadSheetOpen(true)}
+                          >
+                            <Upload size={14} />
+                            Import budget
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <dl className="mt-5 grid gap-3 sm:grid-cols-3">
                       <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3">
-                        <dt className="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-400">Total budget</dt>
-                        <dd className="mt-1 text-sm font-bold text-slate-800">{formatMoney(selectedProgram.budgetAmount)}</dd>
+                        <dt className="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-400">
+                          Total budget · {revisionLabel(currentRevision)}
+                        </dt>
+                        <dd className="mt-1 text-sm font-bold text-slate-800">{formatMoney(programBudget)}</dd>
+                        {(selectedProgram.revisionTotals?.length || 0) > 1 && (
+                          <dd className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-500">
+                            {(selectedProgram.revisionTotals || [])
+                              .filter((stage) => !stage.isCurrent)
+                              .map((stage) => (
+                                <span
+                                  key={stage.revision}
+                                  title={[
+                                    stage.startedByName ? `Started by ${stage.startedByName}` : '',
+                                    stage.recordedLines ? `Budget lines: ${formatMoney(stage.totalAmount)}` : ''
+                                  ].filter(Boolean).join(' · ') || undefined}
+                                >
+                                  {stage.label}:{' '}
+                                  {stage.budgetAmount !== null && stage.budgetAmount !== undefined
+                                    ? formatMoney(stage.budgetAmount)
+                                    : 'not recorded'}{' '}
+                                  →
+                                </span>
+                              ))}
+                            <span className="font-semibold text-[#172550]">{revisionLabel(currentRevision)}</span>
+                          </dd>
+                        )}
+                        {hasBudgetLines && Math.abs(currentBudgetTotal - programBudget) >= 1 && (
+                          <dd className="mt-1 text-[11px] text-slate-500">
+                            Budget lines: {formatMoney(currentBudgetTotal)}
+                            {currentBudgetTotal > programBudget && (
+                              <span className="font-semibold text-amber-700"> · {formatMoney(currentBudgetTotal - programBudget)} over the program budget</span>
+                            )}
+                          </dd>
+                        )}
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3">
                         <dt className="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-400">Program manager</dt>
                         <dd className="mt-1 truncate text-sm font-bold text-slate-800">{selectedProgram.programManagerName || 'Not assigned'}</dd>
                       </div>
                       <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3">
-                        <dt className="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-400">Plan summary</dt>
-                        <dd className="mt-1 text-sm font-bold text-slate-800">
-                          {selectedProgram.type === 'Admin'
-                            ? `${adminOutput?.activities.length || 0} activities`
-                            : `${selectedProgram.outcomes.length} outcomes`}
+                        <dt className="text-[11px] font-bold uppercase tracking-[0.08em] text-slate-400">Remaining budget</dt>
+                        <dd className={clsx('mt-1 text-sm font-bold', remainingBudget < 0 ? 'text-rose-600' : 'text-slate-800')}>
+                          {formatMoney(remainingBudget)}
+                        </dd>
+                        <dd className="mt-1 text-[11px] text-slate-500">
+                          {formatMoney(Number(selectedProgram.accountedTotal || 0))} accounted for
+                          {remainingBudget < 0 && ' · over budget'}
                         </dd>
                       </div>
                     </dl>
@@ -1071,6 +1266,7 @@ export const ProjectsPage = () => {
                                     <span><strong className="font-semibold text-slate-700">Unit cost:</strong> {formatMoney(budgetLine.unitPrice)}</span>
                                     {budgetLine.units && <span><strong className="font-semibold text-slate-700">Unit:</strong> {budgetLine.units}</span>}
                                   </div>
+                                  <BudgetLineHistory line={budgetLine} currentRevision={currentRevision} />
                                 </div>
                                 <div className="flex items-center gap-2">
                                   <div className="text-right">
@@ -1282,6 +1478,83 @@ export const ProjectsPage = () => {
               </div>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={revisionDialogOpen} onOpenChange={setRevisionDialogOpen}>
+        <DialogContent className="max-w-md p-0">
+          <DialogHeader className="block border-b border-slate-100 py-4 pl-5 pr-14">
+            <DialogTitle className="text-base font-semibold text-slate-900">
+              Start {revisionLabel(currentRevision + 1)}
+            </DialogTitle>
+            <DialogDescription className="mt-1 leading-5">
+              The current {revisionLabel(currentRevision)} program budget and the figures of every budget line will be
+              kept for reference.
+              You can then edit the lines or import the revised budget workbook. From now on, all totals and
+              requisitions use the {revisionLabel(currentRevision + 1)} figures.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 p-5">
+            <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              <span className="font-semibold">{selectedProgram?.name}</span> · {revisionLabel(currentRevision)} program budget{' '}
+              <span className="font-semibold">{formatMoney(Number(selectedProgram?.budgetAmount || 0))}</span>
+              {hasBudgetLines && <> · budget lines <span className="font-semibold">{formatMoney(currentBudgetTotal)}</span></>}
+            </div>
+            <div>
+              <label className="form-label text-slate-900" htmlFor="revision-budget">
+                {revisionLabel(currentRevision + 1)} program budget (UGX)
+              </label>
+              <input
+                id="revision-budget"
+                className="input"
+                type="number"
+                min={0}
+                step="any"
+                required
+                autoFocus
+                value={revisionBudget}
+                onChange={(event) => setRevisionBudget(event.target.value)}
+              />
+              {revisionBudget.trim() !== '' && Number.isFinite(Number(revisionBudget)) && (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {formatMoney(Number(revisionBudget))}
+                  {Number(revisionBudget) !== Number(selectedProgram?.budgetAmount || 0) && (
+                    <> ({Number(revisionBudget) > Number(selectedProgram?.budgetAmount || 0) ? '+' : '−'}
+                      {formatMoney(Math.abs(Number(revisionBudget) - Number(selectedProgram?.budgetAmount || 0)))} vs {revisionLabel(currentRevision)})</>
+                  )}
+                </p>
+              )}
+            </div>
+            <div>
+              <label className="form-label text-slate-900" htmlFor="revision-note">
+                Note <span className="font-normal text-slate-400">(optional)</span>
+              </label>
+              <input
+                id="revision-note"
+                className="input"
+                maxLength={500}
+                value={revisionNote}
+                placeholder="e.g. Mid-year review approved by the board"
+                onChange={(event) => setRevisionNote(event.target.value)}
+              />
+            </div>
+            {currentRevision + 1 === MAX_REVISION && (
+              <p className="text-xs text-amber-700">{revisionLabel(MAX_REVISION)} is the final review stage.</p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn btn-light" onClick={() => setRevisionDialogOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleStartRevision}
+                disabled={startingRevision || revisionBudget.trim() === ''}
+              >
+                {startingRevision ? 'Starting…' : `Start ${revisionLabel(currentRevision + 1)}`}
+              </button>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -1550,6 +1823,23 @@ export const ProjectsPage = () => {
                   </p>
                 </div>
 
+                {budgetPreview.revisionChange && (
+                  <div className="rounded-lg border border-[#bfe8f4] bg-[#e9f7fb] p-3 text-xs text-[#155e75]">
+                    <p className="font-semibold">
+                      Saving moves this program from {budgetPreview.revisionChange.fromLabel} to {budgetPreview.revisionChange.toLabel}.
+                    </p>
+                    <p className="mt-0.5">
+                      The current figures are kept as {budgetPreview.revisionChange.fromLabel}, and the file's figures become the{' '}
+                      {budgetPreview.revisionChange.toLabel} budget used for all totals.
+                    </p>
+                  </div>
+                )}
+                {!!budgetPreview.historyValuesImported && (
+                  <p className="text-xs text-slate-500">
+                    {budgetPreview.historyValuesImported} earlier-review total{budgetPreview.historyValuesImported === 1 ? '' : 's'} from
+                    the file's Original / Revision I columns will be kept as history.
+                  </p>
+                )}
                 {!!budgetPreview.warnings?.length && (
                   <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
                     <p className="text-xs font-semibold text-amber-800">Check before saving:</p>

@@ -192,7 +192,21 @@ const dashboardResolvers = {
       const [[program]] = await db.execute(`SELECT * FROM programs WHERE id = ?`, [args.programId]);
       if (!program) throw new Error('Program not found');
 
-      const totalBudget = program.third_budget ?? program.second_budget ?? program.budget_amount;
+      // The program budget at the latest review: programs.budget_amount is always the
+      // current stage's amount (earlier amounts are kept in program_budget_revisions).
+      // Fall back to the total of the budget lines when no program budget was set.
+      const [[linesRow]] = await db.execute(
+        `SELECT COUNT(bl.id) AS line_count, COALESCE(SUM(bl.total_amount), 0) AS total
+         FROM program_budget_lines bl
+         JOIN program_activities act ON act.id = bl.activity_id AND act.deleted = 0
+         JOIN program_outputs o ON o.id = act.output_id AND o.deleted = 0
+         JOIN program_outcomes oc ON oc.id = o.outcome_id AND oc.deleted = 0
+         WHERE oc.program_id = ? AND bl.deleted = 0`,
+        [args.programId]
+      );
+      const totalBudget = Number(program.budget_amount) > 0
+        ? Number(program.budget_amount)
+        : (Number(linesRow?.line_count) > 0 ? Number(linesRow.total) : null);
       if (totalBudget == null) {
         return { usedPercent: null, balancePercent: null, budget: null, used: null, programs };
       }

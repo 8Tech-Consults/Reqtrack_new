@@ -27,9 +27,9 @@ async function sendEmail(params) {
 
     // create reusable transporter object using the default SMTP transport
     const transporter = nodemailer.createTransport({
-      host: "naduganda.org",
-      port: 587,
-      secure: false, // true for 465, false for other ports
+      host: "server125.web-hosting.com",
+      port: 465,
+      secure: true, // true for 465, false for other ports
       auth: {
         user: smtpUser,
         pass: smtpPass,

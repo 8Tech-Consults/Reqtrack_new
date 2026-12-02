@@ -51,6 +51,61 @@ const nameKey = (value) => String(value ?? '').trim().toLowerCase();
 
 const sameNumber = (a, b) => Math.abs(Number(a || 0) - Number(b || 0)) < 0.005;
 
+// ─── Budget reviews ────────────────────────────────────────────────────────
+// A program's budget moves Original (0) -> Revision I (1) -> Revision II (2).
+// program_budget_lines always holds the CURRENT stage's figures, so every
+// calculation uses the latest review. Leaving a stage freezes its figures into
+// program_budget_line_revisions (see sql/033_budget_revisions.sql).
+const REVISION_LABELS = ['Original', 'Revision I', 'Revision II'];
+const MAX_REVISION = REVISION_LABELS.length - 1;
+const revisionLabel = (revision) => REVISION_LABELS[Number(revision)] || `Revision ${revision}`;
+
+// Copy every current budget line of the program into the history of `revision`.
+const freezeStage = async (connection, programId, revision) => {
+  const [result] = await connection.execute(
+    `INSERT INTO program_budget_line_revisions
+       (budget_line_id, revision, quantity, frequency, unit_price, units, total_amount, has_breakdown, created_at)
+     SELECT bl.id, ?, bl.quantity, bl.frequency, bl.unit_price, bl.units, bl.total_amount, 1, NOW()
+     FROM program_budget_lines bl
+     JOIN program_activities a ON a.id = bl.activity_id AND a.deleted = 0
+     JOIN program_outputs o ON o.id = a.output_id AND o.deleted = 0
+     JOIN program_outcomes oc ON oc.id = o.outcome_id AND oc.deleted = 0
+     WHERE oc.program_id = ? AND bl.deleted = 0
+     ON DUPLICATE KEY UPDATE
+       quantity = VALUES(quantity), frequency = VALUES(frequency), unit_price = VALUES(unit_price),
+       units = VALUES(units), total_amount = VALUES(total_amount), has_breakdown = 1`,
+    [revision, programId]
+  );
+  return result.affectedRows;
+};
+
+// Keep the program budget amount of the stage being left (call BEFORE changing
+// programs.budget_amount). Also makes sure the Original stage row exists.
+const freezeProgramBudget = async (connection, programId, revision) => {
+  await connection.execute(
+    `INSERT IGNORE INTO program_budget_revisions (program_id, revision, budget_amount, started_by, started_at, note, source)
+     SELECT id, 0, budget_amount, created_by, created_at, NULL, 'manual' FROM programs WHERE id = ?`,
+    [programId]
+  );
+  await connection.execute(
+    `INSERT INTO program_budget_revisions (program_id, revision, budget_amount, started_at, source)
+     SELECT id, ?, budget_amount, NOW(), 'manual' FROM programs WHERE id = ?
+     ON DUPLICATE KEY UPDATE budget_amount = COALESCE(program_budget_revisions.budget_amount, VALUES(budget_amount))`,
+    [revision, programId]
+  );
+};
+
+// Record that the program reached `revision`, with the program budget for that stage.
+const recordStage = async (connection, { programId, revision, userId, budgetAmount = null, note = null, source = 'manual' }) => {
+  await connection.execute(
+    `INSERT INTO program_budget_revisions (program_id, revision, budget_amount, started_by, started_at, note, source)
+     VALUES (?, ?, ?, ?, NOW(), ?, ?)
+     ON DUPLICATE KEY UPDATE budget_amount = VALUES(budget_amount), started_by = VALUES(started_by),
+       started_at = VALUES(started_at), note = VALUES(note), source = VALUES(source)`,
+    [programId, revision, budgetAmount, userId || null, note, source]
+  );
+};
+
 // Reads an uploaded budget workbook in either supported layout:
 //   - the NAD budget workbook (Budget Revision layout, see parseNadBudgetSheet), or
 //   - the older simple template (A=Outcome ... I=Frequency, see parseTemplateSheet).
@@ -82,7 +137,41 @@ const parseBudgetWorkbook = async (filePath, programType) => {
 const NAD_START_MARKER = /^\s*other direct activity costs/i;
 const NAD_END_MARKER = /grand total/i;
 const NAD_FILLER_TEXT = /^\s*(add lines as needed|description of the activity)/i;
-const NAD_COLUMNS = { costType: 6, units: 7, unitCost: 8, quantity: 9, frequency: 10 };
+const NAD_COLUMNS = { costType: 6, units: 7, unitCost: 8, quantity: 9, frequency: 10, budget: 11 };
+// Earlier review totals carried in the workbook: D = Original, E = Revision I.
+const NAD_HISTORY_COLUMNS = [
+  { revision: 0, column: 4 },
+  { revision: 1, column: 5 }
+];
+
+// "Revision II" / "Rev 2" -> 2, "Revision I" / "Rev I" -> 1, "Original" -> 0, else null.
+const parseStageText = (value) => {
+  const text = String(value || '');
+  if (/\brev(ision)?\.?\s*(ii|2)\b/i.test(text)) return 2;
+  if (/\brev(ision)?\.?\s*(i|1)\b/i.test(text)) return 1;
+  if (/\boriginal\b/i.test(text)) return 0;
+  return null;
+};
+
+// Which review stage the file's unit cost x quantity x frequency figures are:
+// the template's "Budget stage" cell, else the Budget column's header text
+// (NAD's workbook says "BUDGET REVISION II"), else Original.
+const detectFileStage = (sheet, headerRow) => {
+  for (let r = 1; r < headerRow; r += 1) {
+    const row = sheet.getRow(r);
+    for (let col = 1; col <= 12; col += 1) {
+      if (/^\s*budget stage\s*:?\s*$/i.test(cellText(row.getCell(col)))) {
+        const stage = parseStageText(cellText(row.getCell(col + 1)));
+        if (stage !== null) return stage;
+      }
+    }
+  }
+  for (let r = headerRow; r <= headerRow + 2; r += 1) {
+    const stage = parseStageText(cellText(sheet.getRow(r).getCell(NAD_COLUMNS.budget)));
+    if (stage !== null) return stage;
+  }
+  return 0;
+};
 
 const findNadHeaderRow = (sheet) => {
   const scanTo = Math.min(25, Math.max(sheet.actualRowCount || 0, sheet.rowCount || 0));
@@ -148,6 +237,8 @@ const parseNadBudgetSheet = (sheet, headerRow, programType) => {
     };
   }
 
+  const stage = detectFileStage(sheet, headerRow);
+  const historyColumns = NAD_HISTORY_COLUMNS.filter((h) => h.revision < stage);
   const descriptionRows = verticallyMergedCCells(sheet);
   const rawLines = [];
   let currentOutcome = null;
@@ -180,6 +271,19 @@ const parseNadBudgetSheet = (sheet, headerRow, programType) => {
       const unitPrice = numberOrZero(NAD_COLUMNS.unitCost, 'Unit cost');
       const quantity = numberOrZero(NAD_COLUMNS.quantity, 'Quantity');
       const frequency = numberOrZero(NAD_COLUMNS.frequency, 'Frequency');
+      // Totals of earlier review stages (blank = no history for that stage).
+      const history = historyColumns
+        .map(({ revision, column }) => {
+          const cell = row.getCell(column);
+          if (!cellText(cell).trim()) return null;
+          const value = cellNumber(cell);
+          if (value === null || value < 0) {
+            rowErrors.push(`${revisionLabel(revision)} budget (column ${String.fromCharCode(64 + column)}) must be a number 0 or greater`);
+            return null;
+          }
+          return { revision, totalAmount: value };
+        })
+        .filter(Boolean);
 
       if (programType === 'Activity') {
         if (!currentOutcome) rowErrors.push('no Outcome (column A) set above it');
@@ -202,6 +306,7 @@ const parseNadBudgetSheet = (sheet, headerRow, programType) => {
         unitPrice,
         quantity,
         frequency,
+        history,
       });
       continue;
     }
@@ -251,10 +356,11 @@ const parseNadBudgetSheet = (sheet, headerRow, programType) => {
       unitPrice: line.unitPrice,
       quantity: line.quantity,
       frequency: line.frequency,
+      history: line.history,
     };
   });
 
-  return { errors, lines, warnings, fileProgramName };
+  return { errors, lines, warnings, fileProgramName, stage };
 };
 
 // ─── Simple template layout (older template) ───────────────────────────────
@@ -368,6 +474,7 @@ const buildBudgetTree = (lines) => {
       unitPrice: line.unitPrice,
       quantity: line.quantity,
       frequency: line.frequency,
+      history: line.history || [],
       sortOrder: activity.budgetLines.length,
     });
   }
@@ -438,10 +545,38 @@ const buildStructure = async (programIds) => {
     }
   }
 
+  // Frozen figures of earlier review stages, per budget line.
+  const revisionsByLine = {};
+  if (budgetLines.length) {
+    const lineIds = budgetLines.map((row) => String(row.id));
+    const [revisionRows] = await db.execute(
+      `SELECT budget_line_id, revision, quantity, frequency, unit_price, units, total_amount, has_breakdown
+       FROM program_budget_line_revisions
+       WHERE budget_line_id IN (${lineIds.map(() => '?').join(', ')})
+       ORDER BY revision ASC`,
+      lineIds
+    );
+    for (const row of revisionRows) {
+      const key = String(row.budget_line_id);
+      if (!revisionsByLine[key]) revisionsByLine[key] = [];
+      const hasBreakdown = Boolean(row.has_breakdown);
+      revisionsByLine[key].push({
+        revision: Number(row.revision),
+        label: revisionLabel(row.revision),
+        quantity: hasBreakdown && row.quantity !== null ? Number(row.quantity) : null,
+        frequency: hasBreakdown && row.frequency !== null ? Number(row.frequency) : null,
+        unitPrice: hasBreakdown && row.unit_price !== null ? Number(row.unit_price) : null,
+        units: row.units || null,
+        totalAmount: Number(row.total_amount || 0),
+        hasBreakdown
+      });
+    }
+  }
+
   const budgetLinesByActivity = budgetLines.reduce((acc, row) => {
     const key = String(row.activity_id);
     if (!acc[key]) acc[key] = [];
-    acc[key].push(mapProgramNode(row));
+    acc[key].push({ ...mapProgramNode(row), revisions: revisionsByLine[String(row.id)] || [] });
     return acc;
   }, {});
 
@@ -494,7 +629,7 @@ export const fetchPrograms = async ({id, programManager_id}) => {
 
     const [rows] = await db.execute(
       `SELECT p.id, p.name, p.description, p.budget_amount, p.program_manager_id, p.status, p.type, p.created_at,
-              u.name AS program_manager_name
+              p.current_revision, u.name AS program_manager_name
       FROM programs p
       LEFT JOIN users u ON u.id = p.program_manager_id
       ${where}
@@ -507,18 +642,82 @@ export const fetchPrograms = async ({id, programManager_id}) => {
     const programIds = rows.map((row) => String(row.id));
     const structureByProgram = await buildStructure(programIds);
 
-    return rows.map((row) => ({
-      id: String(row.id),
-      name: row.name,
-      description: row.description || '',
-      budgetAmount: Number(row.budget_amount || 0),
-      programManagerId: row.program_manager_id || null,
-      programManagerName: row.program_manager_name || null,
-      status: row.status,
-      type: row.type || 'Activity',
-      createdAt: row.created_at,
-      outcomes: structureByProgram[String(row.id)] || []
-    }));
+    const [stageRows] = await db.execute(
+      `SELECT r.program_id, r.revision, r.budget_amount, r.started_at, r.note, r.source, u.name AS started_by_name
+       FROM program_budget_revisions r
+       LEFT JOIN users u ON u.id = r.started_by
+       WHERE r.program_id IN (${programIds.map(() => '?').join(', ')})`,
+      programIds
+    );
+    // Amount already accounted for: accountabilities submitted against the program's
+    // requisitions (drafts aren't submitted yet, so they don't count).
+    const [accountedRows] = await db.execute(
+      `SELECT r.program_id, COALESCE(SUM(a.total_accounted_amount), 0) AS accounted
+       FROM accountability_records a
+       JOIN requisitions r ON r.id = a.requisition_id AND r.deleted = 0
+       WHERE a.status <> 'Draft' AND r.program_id IN (${programIds.map(() => '?').join(', ')})
+       GROUP BY r.program_id`,
+      programIds
+    );
+    const accountedByProgram = new Map(accountedRows.map((row) => [String(row.program_id), Number(row.accounted || 0)]));
+
+    const stagesByProgram = stageRows.reduce((acc, row) => {
+      (acc[String(row.program_id)] ||= {})[Number(row.revision)] = row;
+      return acc;
+    }, {});
+
+    return rows.map((row) => {
+      const outcomes = structureByProgram[String(row.id)] || [];
+      const currentRevision = Number(row.current_revision || 0);
+      const lines = outcomes.flatMap((oc) => oc.outputs.flatMap((op) => op.activities.flatMap((a) => a.budgetLines)));
+
+      // Latest stage = the live budget lines; earlier stages = their frozen figures.
+      const budgetTotal = lines.reduce((sum, line) => sum + line.totalAmount, 0);
+      const stages = stagesByProgram[String(row.id)] || {};
+      const revisionTotals = Array.from({ length: currentRevision + 1 }, (_, revision) => ({
+        revision,
+        label: revisionLabel(revision),
+        isCurrent: revision === currentRevision,
+        totalAmount: revision === currentRevision
+          ? budgetTotal
+          : lines.reduce(
+            (sum, line) => sum + (line.revisions.find((r) => r.revision === revision)?.totalAmount || 0),
+            0
+          ),
+        // How many lines have figures for this stage (0 = stage never recorded per line).
+        recordedLines: revision === currentRevision
+          ? lines.length
+          : lines.filter((line) => line.revisions.some((r) => r.revision === revision)).length,
+        // Program budget amount in that stage (the current stage = the program's amount now).
+        budgetAmount: revision === currentRevision
+          ? Number(row.budget_amount || 0)
+          : (stages[revision]?.budget_amount !== null && stages[revision]?.budget_amount !== undefined
+            ? Number(stages[revision].budget_amount)
+            : null),
+        startedAt: stages[revision]?.started_at || (revision === 0 ? row.created_at : null),
+        startedByName: stages[revision]?.started_by_name || null,
+        note: stages[revision]?.note || null,
+        source: stages[revision]?.source || null
+      }));
+
+      return {
+        id: String(row.id),
+        name: row.name,
+        description: row.description || '',
+        budgetAmount: Number(row.budget_amount || 0),
+        budgetTotal,
+        accountedTotal: accountedByProgram.get(String(row.id)) || 0,
+        currentRevision,
+        currentRevisionLabel: revisionLabel(currentRevision),
+        revisionTotals,
+        programManagerId: row.program_manager_id || null,
+        programManagerName: row.program_manager_name || null,
+        status: row.status,
+        type: row.type || 'Activity',
+        createdAt: row.created_at,
+        outcomes
+      };
+    });
   } catch (error) {
     throw new GraphQLError(error.message || 'Failed to fetch programs.');
   }
@@ -859,7 +1058,7 @@ const programsResolvers = {
       }
 
       const [[program]] = await db.execute(
-        `SELECT id, name, type FROM programs WHERE id = ? AND deleted = 0 LIMIT 1`,
+        `SELECT id, name, type, budget_amount, current_revision FROM programs WHERE id = ? AND deleted = 0 LIMIT 1`,
         [id]
       );
       if (!program) {
@@ -916,11 +1115,69 @@ const programsResolvers = {
         };
       }
 
+      // Review stages: the file's figures belong to stage fileStage (NAD's workbook
+      // says e.g. "BUDGET REVISION II"; the older template has no stage, so it
+      // updates the program's current stage).
+      const programStage = Number(program.current_revision || 0);
+      const fileStage = Number.isInteger(parsed.stage) ? parsed.stage : programStage;
+      if (fileStage < programStage) {
+        return {
+          success: false,
+          message: `This file is a ${revisionLabel(fileStage)} budget, but the program is already at ${revisionLabel(programStage)}. Upload the ${revisionLabel(programStage)} figures instead.`,
+          createdBudgetLines: 0,
+          errors: [],
+          warnings,
+        };
+      }
+      const revisionChange = fileStage > programStage
+        ? { from: programStage, fromLabel: revisionLabel(programStage), to: fileStage, toLabel: revisionLabel(fileStage) }
+        : null;
+
       const tree = buildBudgetTree(parsed.lines);
 
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
+
+        // Moving to a later review: keep the program's current figures as the stage
+        // it is leaving, then the file's figures become the new current stage.
+        if (revisionChange) {
+          await freezeStage(connection, id, programStage);
+          await freezeProgramBudget(connection, id, programStage);
+          await connection.execute(
+            `UPDATE programs SET current_revision = ?, updated_by = ?, updated_at = NOW() WHERE id = ?`,
+            [fileStage, context?.req?.user?.id || null, id]
+          );
+          // The workbook carries line figures, not the program budget amount, so the
+          // program budget carries over; it can be changed on the program afterwards.
+          for (let stage = programStage + 1; stage <= fileStage; stage += 1) {
+            await recordStage(connection, {
+              programId: id,
+              revision: stage,
+              userId: context?.req?.user?.id || null,
+              budgetAmount: Number(program.budget_amount || 0),
+              note: 'Budget workbook upload',
+              source: 'upload',
+            });
+          }
+        }
+
+        // Earlier-stage totals from the file (Original / Revision I columns) are
+        // stored as history only where the line has none yet - figures recorded in
+        // the system are never overwritten by the file.
+        let historyValuesImported = 0;
+        const saveHistory = async (budgetLineId, line) => {
+          for (const entry of line.history || []) {
+            if (entry.revision >= fileStage) continue;
+            const [result] = await connection.execute(
+              `INSERT IGNORE INTO program_budget_line_revisions
+                 (budget_line_id, revision, quantity, frequency, unit_price, units, total_amount, has_breakdown, created_at)
+               VALUES (?, ?, NULL, NULL, NULL, ?, ?, 0, NOW())`,
+              [budgetLineId, entry.revision, line.units, entry.totalAmount]
+            );
+            historyValuesImported += result.affectedRows;
+          }
+        };
 
         // Merge the upload into the existing structure by name rather than
         // replacing it: requisitions reference these rows by id, so existing
@@ -1031,7 +1288,7 @@ const programsResolvers = {
                 };
 
                 if (!match) {
-                  await saveData({
+                  const newLineId = await saveData({
                     connection,
                     table: 'program_budget_lines',
                     id: null,
@@ -1049,8 +1306,11 @@ const programsResolvers = {
                   });
                   createdBudgetLines += 1;
                   changes.push({ ...lineChange, action: 'new' });
+                  await saveHistory(newLineId, line);
                   continue;
                 }
+
+                await saveHistory(match.id, line);
 
                 const previousUnits = String(match.units ?? '').trim();
                 const valuesChanged =
@@ -1093,7 +1353,7 @@ const programsResolvers = {
         }
 
         const plural = (count) => (count === 1 ? '' : 's');
-        const summary = `${createdBudgetLines} new, ${updatedBudgetLines} updated, ${unchangedBudgetLines} unchanged budget line${plural(createdBudgetLines + updatedBudgetLines + unchangedBudgetLines)}`;
+        const summary = `${createdBudgetLines} new, ${updatedBudgetLines} updated, ${unchangedBudgetLines} unchanged budget line${plural(createdBudgetLines + updatedBudgetLines + unchangedBudgetLines)}${revisionChange ? `; moves the budget to ${revisionChange.toLabel}` : ''}`;
 
         if (dryRun) {
           await connection.rollback();
@@ -1111,6 +1371,8 @@ const programsResolvers = {
           changes,
           errors: [],
           warnings,
+          revisionChange,
+          historyValuesImported,
         };
       } catch (error) {
         await connection.rollback();
@@ -1232,6 +1494,110 @@ const programsResolvers = {
         success: true,
         message: 'Program deleted successfully.',
         program: null
+      };
+    },
+
+    startBudgetRevision: async (_parent, { programId, note, budgetAmount }, context) => {
+      const userId = context?.req?.user?.id || null;
+      const userPermissions = context?.req?.user?.permissions;
+      if (!hasPermission(userPermissions, 'can_manage_programs') && !hasPermission(userPermissions, 'can_enter_budget')) {
+        throw new GraphQLError("You don't have permission to start a budget review.", {
+          extensions: { code: 'FORBIDDEN' }
+        });
+      }
+
+      const id = String(programId || '').trim();
+      const trimmedNote = String(note || '').trim().slice(0, 500) || null;
+      const newBudgetAmount = Number(budgetAmount);
+      if (budgetAmount === null || budgetAmount === undefined || !Number.isFinite(newBudgetAmount) || newBudgetAmount < 0) {
+        throw new GraphQLError('Enter the reviewed program budget (0 or more).', { extensions: { code: 'BAD_USER_INPUT' } });
+      }
+      let connection;
+      let next;
+      let programName;
+
+      try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[program]] = await connection.execute(
+          `SELECT id, name, budget_amount, current_revision, program_manager_id FROM programs WHERE id = ? AND deleted = 0 LIMIT 1 FOR UPDATE`,
+          [id]
+        );
+        if (!program) {
+          throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
+        }
+
+        const current = Number(program.current_revision || 0);
+        if (current >= MAX_REVISION) {
+          throw new GraphQLError(`${revisionLabel(MAX_REVISION)} is the final budget review for this program.`, {
+            extensions: { code: 'BAD_USER_INPUT' }
+          });
+        }
+        next = current + 1;
+        programName = program.name;
+
+        // Keep the figures of the stage being left; the live lines become the new stage.
+        // The program budget is reviewed too: keep the old amount with the old stage.
+        await freezeStage(connection, id, current);
+        await freezeProgramBudget(connection, id, current);
+        await connection.execute(
+          `UPDATE programs SET current_revision = ?, budget_amount = ?, updated_by = ?, updated_at = NOW() WHERE id = ?`,
+          [next, newBudgetAmount, userId, id]
+        );
+        await recordStage(connection, {
+          programId: id,
+          revision: next,
+          userId,
+          budgetAmount: newBudgetAmount,
+          note: trimmedNote,
+          source: 'manual'
+        });
+        await connection.commit();
+
+        if (program.program_manager_id && String(program.program_manager_id) !== String(userId || '')) {
+          const title = `${revisionLabel(next)} started`;
+          const message = `${revisionLabel(next)} of the "${program.name}" budget has started. The ${revisionLabel(current)} figures have been kept for reference.`;
+          notifyUser({
+            userId: program.program_manager_id,
+            type: 'BudgetRevisionStarted',
+            title,
+            message,
+            entityType: 'Program',
+            entityId: id,
+            createdBy: userId,
+            email: {
+              subject: `${title}: ${program.name}`,
+              template: {
+                heading: title,
+                preheader: message,
+                paragraphs: [message, 'Budget lines can now be updated with the revised figures.'],
+                details: [
+                  { label: 'Program', value: program.name },
+                  { label: 'Previous stage', value: revisionLabel(current) },
+                  { label: 'New stage', value: revisionLabel(next) },
+                  { label: `${revisionLabel(current)} program budget`, value: `UGX ${Number(program.budget_amount || 0).toLocaleString('en-US')}` },
+                  { label: `${revisionLabel(next)} program budget`, value: `UGX ${newBudgetAmount.toLocaleString('en-US')}` },
+                  ...(trimmedNote ? [{ label: 'Note', value: trimmedNote }] : [])
+                ]
+              }
+            }
+          });
+        }
+      } catch (error) {
+        if (connection) await connection.rollback().catch(() => undefined);
+        if (error instanceof GraphQLError) throw error;
+        console.error('startBudgetRevision error:', error);
+        throw new GraphQLError('Failed to start the budget review.', { extensions: { code: 'INTERNAL_SERVER_ERROR' } });
+      } finally {
+        if (connection) connection.release();
+      }
+
+      const [program] = await fetchPrograms({ id });
+      return {
+        success: true,
+        message: `${revisionLabel(next)} started for "${programName}". The previous figures have been kept.`,
+        program
       };
     }
   }

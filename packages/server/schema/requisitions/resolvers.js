@@ -7,7 +7,7 @@ import { fetchPrograms } from '../programs/resolvers.js';
 import saveUpload from '../../helpers/saveUpload.js';
 import checkPermission from '../../helpers/checkPermission.js';
 import hasPermission from '../../helpers/hasPermission.js';
-import { notifyUser, notifyUsersWithPermission } from '../../helpers/notifications.js';
+import { notifyUser, notifyUsersWithPermission, notifyUsersWithRole } from '../../helpers/notifications.js';
 
 const toNumber = (value, fallback = 0) => {
   const parsed = Number(value);
@@ -601,11 +601,11 @@ const requisitionResolvers = {
           [requisitionIdString]
         );
 
-        // New and resubmitted requisitions notify whoever reviews them first.
+        // New and resubmitted requisitions: Finance gets an in-app notification and
+        // an email; anyone else who reviews requisitions first still gets the
+        // in-app notification. Runs in the background so it never delays the save.
         if (saved && (!id || resubmitting)) {
-          notifyUsersWithPermission({
-            permissionKey: 'can_accept_requisitions',
-            excludeUserId: userId,
+          const notification = {
             type: resubmitting ? 'RequisitionAmended' : 'RequisitionSubmitted',
             title: resubmitting
               ? 'Amended requisition awaiting approval'
@@ -616,7 +616,45 @@ const requisitionResolvers = {
             entityType: 'Requisition',
             entityId: requisitionIdString,
             createdBy: userId,
-          });
+          };
+          const clientUrl = String(process.env.CLIENT_URL || context?.req?.headers?.origin || '').replace(/\/+$/, '');
+
+          void (async () => {
+            const [[program]] = await db
+              .execute(`SELECT name FROM programs WHERE id = ? LIMIT 1`, [saved.program_id])
+              .catch(() => [[null]]);
+            const financeIds = await notifyUsersWithRole({
+              roleName: 'Finance',
+              excludeUserId: userId,
+              ...notification,
+              email: {
+                subject: `${notification.title}: ${saved.requisition_no}`,
+                template: {
+                  heading: notification.title,
+                  preheader: notification.message,
+                  paragraphs: [
+                    resubmitting
+                      ? `${userName || 'A staff member'} has amended a requisition and resubmitted it for your approval.`
+                      : `${userName || 'A staff member'} has submitted a new requisition for your approval.`,
+                  ],
+                  details: [
+                    { label: 'Requisition', value: saved.requisition_no },
+                    { label: 'Title', value: saved.title },
+                    { label: 'Program', value: program?.name || '—' },
+                    { label: 'Requested by', value: userName || '—' },
+                    { label: 'Amount', value: `UGX ${Number(saved.total_requested_amount || 0).toLocaleString('en-US')}` },
+                  ],
+                  ...(clientUrl ? { action: { label: 'Review requisition', url: `${clientUrl}/requisitions` } } : {}),
+                },
+              },
+            });
+            await notifyUsersWithPermission({
+              permissionKey: 'can_accept_requisitions',
+              excludeUserId: userId,
+              excludeUserIds: financeIds,
+              ...notification,
+            });
+          })().catch((notifyError) => console.error('Requisition notification failed:', notifyError.message));
         }
 
         return {
@@ -706,18 +744,64 @@ const requisitionResolvers = {
         });
       }
 
-      // First approval hands the requisition on to whoever gives final authorization.
+      // Finance's approval hands the requisition on for final authorization: the
+      // Country Coordinator gets an in-app notification and an email; anyone else
+      // who authorizes still gets the in-app notification. Runs in the background.
       if (status === 'Accepted') {
-        notifyUsersWithPermission({
-          permissionKey: 'can_approve_requisitions',
-          excludeUserId: userId,
+        const notification = {
           type: 'RequisitionAwaitingAuthorization',
           title: 'Requisition awaiting authorization',
           message: `${label} was approved and is awaiting your authorization.`,
           entityType: 'Requisition',
           entityId: id,
           createdBy: userId,
-        });
+        };
+        const clientUrl = String(process.env.CLIENT_URL || context?.req?.headers?.origin || '').replace(/\/+$/, '');
+
+        void (async () => {
+          const [[info]] = await db
+            .execute(
+              `SELECT p.name AS program_name, u.name AS requester_name
+               FROM requisitions r
+               LEFT JOIN programs p ON p.id = r.program_id
+               LEFT JOIN users u ON u.id = r.requested_by
+               WHERE r.id = ? LIMIT 1`,
+              [id]
+            )
+            .catch(() => [[null]]);
+          const approverName = await getUserName(userId);
+          const coordinatorIds = await notifyUsersWithRole({
+            roleName: 'Country Coordinator',
+            excludeUserId: userId,
+            ...notification,
+            email: {
+              subject: `${notification.title}: ${current.requisition_no}`,
+              template: {
+                heading: notification.title,
+                preheader: notification.message,
+                paragraphs: [
+                  `${approverName || 'Finance'} has approved this requisition. It now needs your authorization.`,
+                ],
+                ...(trimmedReason ? { callout: { tone: 'info', text: `Finance comment: ${trimmedReason}` } } : {}),
+                details: [
+                  { label: 'Requisition', value: current.requisition_no },
+                  { label: 'Title', value: current.title },
+                  { label: 'Program', value: info?.program_name || '—' },
+                  { label: 'Requested by', value: info?.requester_name || '—' },
+                  { label: 'Approved by', value: approverName || '—' },
+                  { label: 'Amount', value: `UGX ${Number(updated.total_requested_amount || 0).toLocaleString('en-US')}` },
+                ],
+                ...(clientUrl ? { action: { label: 'Authorize requisition', url: `${clientUrl}/requisitions` } } : {}),
+              },
+            },
+          });
+          await notifyUsersWithPermission({
+            permissionKey: 'can_approve_requisitions',
+            excludeUserId: userId,
+            excludeUserIds: coordinatorIds,
+            ...notification,
+          });
+        })().catch((notifyError) => console.error('Authorization notification failed:', notifyError.message));
       }
 
       return mapRequisition(updated);

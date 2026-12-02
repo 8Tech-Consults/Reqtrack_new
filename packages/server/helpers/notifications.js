@@ -79,8 +79,11 @@ export async function notifyUser({
 export async function notifyUsersWithPermission({
   permissionKey,
   excludeUserId = null,
+  // Users already told by another notification (e.g. by role), so they don't get two.
+  excludeUserIds = [],
   ...notification
 }) {
+  const skip = new Set([excludeUserId, ...excludeUserIds].filter(Boolean).map(String));
   let rows;
   try {
     [rows] = await db.execute(
@@ -95,9 +98,45 @@ export async function notifyUsersWithPermission({
   }
 
   const recipientIds = rows
-    .filter((row) => String(row.id) !== String(excludeUserId))
+    .filter((row) => !skip.has(String(row.id)))
     .filter((row) => hasPermission(tryParseJSON(tryParseJSON(row.permissions)), permissionKey))
     .map((row) => row.id);
 
   await Promise.all(recipientIds.map((userId) => notifyUser({ userId, ...notification })));
+}
+
+/**
+ * Notify every active user with the given role name (matched trimmed and
+ * case-insensitively, so "Finance " matches "finance"). Pass `email` to also
+ * send each of them a branded email. Returns the ids notified. Never throws.
+ */
+export async function notifyUsersWithRole({
+  roleName,
+  excludeUserId = null,
+  ...notification
+}) {
+  let rows;
+  try {
+    [rows] = await db.execute(
+      `SELECT users.id
+       FROM users
+       JOIN roles ON roles.id = users.role_id AND roles.deleted = 0
+       WHERE users.deleted = 0 AND users.status = 'active'
+         AND LOWER(TRIM(roles.name)) = LOWER(TRIM(?))`,
+      [roleName]
+    );
+  } catch (error) {
+    console.error("notifyUsersWithRole failed to load recipients:", error.message);
+    return [];
+  }
+
+  const recipientIds = rows
+    .map((row) => row.id)
+    .filter((id) => String(id) !== String(excludeUserId));
+  if (!recipientIds.length) {
+    console.warn(`notifyUsersWithRole: no active users with the "${roleName}" role to notify.`);
+  }
+
+  await Promise.all(recipientIds.map((userId) => notifyUser({ userId, ...notification })));
+  return recipientIds;
 }
