@@ -14,6 +14,126 @@ import { notifyUser } from '../../helpers/notifications.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// ─── Program closure ───────────────────────────────────────────────────────
+// At the end of the year a program is closed (status 'closed'). Before that,
+// every requisition on it must be finished: its accountability closed, or the
+// requisition rejected (never funded). A closed program is read-only.
+
+// Stored requisition status -> label shown to people.
+const REQUISITION_STATUS_LABEL = { Accepted: 'Approved', Approved: 'Authorized' };
+
+const closureBlockerReason = (requisitionStatus, accountabilityStatus) => {
+  switch (requisitionStatus) {
+    case 'Pending':
+    case 'Amended':
+      return 'Waiting for Finance approval';
+    case 'Accepted':
+      return 'Waiting for Country Coordinator authorization';
+    case 'Amendment Requested':
+      return 'Returned to the requester for amendment';
+    case 'Halted':
+      return 'Requisition is halted';
+    default:
+      break;
+  }
+  switch (accountabilityStatus) {
+    case 'Draft':
+      return 'Accountability started but not submitted';
+    case 'Pending':
+      return 'Accountability submitted, waiting for review';
+    case 'Amend':
+      return 'Accountability returned for more information';
+    case 'Amended':
+      return 'Amended accountability waiting for review';
+    default:
+      return 'Accountability not submitted yet';
+  }
+};
+
+// Which of the program's requisitions are finished and which still block closure.
+const getProgramClosureCheck = async (programId, executor = db) => {
+  const [[program]] = await executor.execute(
+    `SELECT id, name, status FROM programs WHERE id = ? AND deleted = 0 LIMIT 1`,
+    [programId]
+  );
+  if (!program) {
+    throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
+  }
+
+  const [rows] = await executor.execute(
+    `SELECT r.id, r.requisition_no, r.title, r.status, r.total_requested_amount, u.name AS requested_by_name,
+            (SELECT COUNT(*) FROM accountability_records a
+              WHERE a.requisition_id = r.id AND a.status = 'Closed') AS closed_accountabilities,
+            (SELECT a.status FROM accountability_records a
+              WHERE a.requisition_id = r.id
+              ORDER BY a.updated_at DESC, a.id DESC LIMIT 1) AS latest_accountability_status
+     FROM requisitions r
+     LEFT JOIN users u ON u.id = r.requested_by
+     WHERE r.program_id = ? AND r.deleted = 0
+     ORDER BY r.created_at ASC`,
+    [programId]
+  );
+
+  let closedRequisitions = 0;
+  let rejectedRequisitions = 0;
+  const blockers = [];
+  for (const row of rows) {
+    if (row.status === 'Rejected') {
+      rejectedRequisitions += 1;
+      continue;
+    }
+    // Closing an accountability marks its requisition Closed; requisitions brought
+    // over from the old system only have the closed accountability, so accept either.
+    if (row.status === 'Closed' || Number(row.closed_accountabilities) > 0) {
+      closedRequisitions += 1;
+      continue;
+    }
+    blockers.push({
+      requisitionId: String(row.id),
+      requisitionNo: row.requisition_no || null,
+      title: row.title,
+      status: row.status,
+      statusLabel: REQUISITION_STATUS_LABEL[row.status] || row.status,
+      accountabilityStatus: row.latest_accountability_status || null,
+      requestedByName: row.requested_by_name || null,
+      amount: Number(row.total_requested_amount || 0),
+      reason: closureBlockerReason(row.status, row.latest_accountability_status)
+    });
+  }
+
+  const alreadyClosed = program.status === 'closed';
+  return {
+    programId: String(program.id),
+    programName: program.name,
+    alreadyClosed,
+    canClose: !alreadyClosed && blockers.length === 0,
+    totalRequisitions: rows.length,
+    closedRequisitions,
+    rejectedRequisitions,
+    blockers
+  };
+};
+
+// Refuse changes to a closed program. Pass a program id, or an activity id with
+// { byActivity: true } (budget lines are added per activity).
+const assertProgramOpen = async (id, { byActivity = false, executor = db } = {}) => {
+  const [[row]] = await executor.execute(
+    byActivity
+      ? `SELECT p.name, p.status FROM program_activities a
+         JOIN program_outputs o ON o.id = a.output_id
+         JOIN program_outcomes oc ON oc.id = o.outcome_id
+         JOIN programs p ON p.id = oc.program_id
+         WHERE a.id = ? LIMIT 1`
+      : `SELECT name, status FROM programs WHERE id = ? LIMIT 1`,
+    [id]
+  );
+  if (row?.status === 'closed') {
+    throw new GraphQLError(`"${row.name}" is closed, so it can no longer be changed.`, {
+      extensions: { code: 'PROGRAM_CLOSED' }
+    });
+  }
+};
+
 // ─── NAD budget template parsing ───────────────────────────────────────────
 // Layout of Nad_budget Template.xlsx ("Sheet1"):
 //   Rows 1-3: merged header block.
@@ -629,9 +749,11 @@ export const fetchPrograms = async ({id, programManager_id}) => {
 
     const [rows] = await db.execute(
       `SELECT p.id, p.name, p.description, p.budget_amount, p.program_manager_id, p.status, p.type, p.created_at,
-              p.current_revision, u.name AS program_manager_name
+              p.current_revision, p.closed_at, p.closure_note, u.name AS program_manager_name,
+              cu.name AS closed_by_name
       FROM programs p
       LEFT JOIN users u ON u.id = p.program_manager_id
+      LEFT JOIN users cu ON cu.id = p.closed_by
       ${where}
       ORDER BY p.created_at DESC`,
       values
@@ -713,6 +835,9 @@ export const fetchPrograms = async ({id, programManager_id}) => {
         programManagerId: row.program_manager_id || null,
         programManagerName: row.program_manager_name || null,
         status: row.status,
+        closedAt: row.closed_at ? new Date(row.closed_at).toISOString() : null,
+        closedByName: row.closed_by_name || null,
+        closureNote: row.closure_note || null,
         type: row.type || 'Activity',
         createdAt: row.created_at,
         outcomes
@@ -771,7 +896,15 @@ const programsResolvers = {
         programManager_id : canViewOwnPrograms? user_id: null
       })
     },
-    programManagers: async () => fetchProgramManagers()
+    programManagers: async () => fetchProgramManagers(),
+
+    programClosureCheck: async (_parent, { programId }, context) => {
+      const userPermissions = context?.req?.user?.permissions;
+      if (!hasPermission(userPermissions, 'can_close_program') && !hasPermission(userPermissions, 'can_manage_programs')) {
+        throw new GraphQLError("You don't have permission to close programs.", { extensions: { code: 'FORBIDDEN' } });
+      }
+      return getProgramClosureCheck(String(programId || '').trim());
+    }
   },
   Mutation: {
     createProgram: async (_parent, { input }, context) => {
@@ -788,7 +921,6 @@ const programsResolvers = {
         description: input?.description ? String(input.description).trim() : null,
         budget_amount: Number(input?.budgetAmount || 0),
         program_manager_id: input?.programManagerId || null,
-        status: input?.status || 'active',
         deleted: 0,
         updated_by: userId,
         updated_at: new Date()
@@ -796,6 +928,13 @@ const programsResolvers = {
 
       // type, created_by and created_at are only set at creation time, so an
       // edit never overwrites them.
+      // Status is 'active' on creation and only changes through closeProgram.
+      if (saveId) {
+        await assertProgramOpen(saveId);
+      } else {
+        data.status = 'active';
+      }
+
       if (!saveId) {
         data.type = requestedType;
         data.created_by = userId;
@@ -949,6 +1088,7 @@ const programsResolvers = {
       if (!program) {
         throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
       }
+      await assertProgramOpen(programId);
 
       const connection = await db.getConnection();
       try {
@@ -1065,6 +1205,7 @@ const programsResolvers = {
         throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
       }
       const programType = program.type || 'Activity';
+      await assertProgramOpen(id);
 
       const uploaded = await saveUpload({
         file,
@@ -1402,6 +1543,7 @@ const programsResolvers = {
       if (!units) {
         throw new GraphQLError('Units is required.', { extensions: { code: 'BAD_USER_INPUT' } });
       }
+      await assertProgramOpen(activityId, { byActivity: true });
 
       const [[activity]] = await db.execute(
         `SELECT id FROM program_activities WHERE id = ? AND deleted = 0 LIMIT 1`,
@@ -1527,6 +1669,7 @@ const programsResolvers = {
         if (!program) {
           throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
         }
+        await assertProgramOpen(id, { executor: connection });
 
         const current = Number(program.current_revision || 0);
         if (current >= MAX_REVISION) {
@@ -1597,6 +1740,116 @@ const programsResolvers = {
       return {
         success: true,
         message: `${revisionLabel(next)} started for "${programName}". The previous figures have been kept.`,
+        program
+      };
+    },
+
+    closeProgram: async (_parent, { programId, note }, context) => {
+      const userId = context?.req?.user?.id || null;
+      checkPermission(
+        context?.req?.user?.permissions,
+        'can_close_program',
+        "You don't have permission to close programs."
+      );
+
+      const id = String(programId || '').trim();
+      if (!id) {
+        throw new GraphQLError('Program is required.', { extensions: { code: 'BAD_USER_INPUT' } });
+      }
+      const closureNote = String(note || '').trim().slice(0, 500) || null;
+
+      let connection;
+      let check;
+      let programRow;
+      try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        // Lock the program so two people can't close it at once, then re-check its
+        // requisitions inside the same transaction.
+        [[programRow]] = await connection.execute(
+          `SELECT id, name, status, program_manager_id, budget_amount FROM programs
+           WHERE id = ? AND deleted = 0 LIMIT 1 FOR UPDATE`,
+          [id]
+        );
+        if (!programRow) {
+          throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
+        }
+        if (programRow.status === 'closed') {
+          throw new GraphQLError(`"${programRow.name}" is already closed.`, { extensions: { code: 'BAD_USER_INPUT' } });
+        }
+
+        check = await getProgramClosureCheck(id, connection);
+        if (check.blockers.length) {
+          const count = check.blockers.length;
+          throw new GraphQLError(
+            `"${programRow.name}" can't be closed yet: ${count} requisition${count === 1 ? ' is' : 's are'} still open. ` +
+              'Every requisition needs its accountability submitted and closed (or must have been rejected).',
+            {
+              extensions: {
+                code: 'PROGRAM_HAS_OPEN_REQUISITIONS',
+                openRequisitions: check.blockers.map((b) => ({
+                  requisitionNo: b.requisitionNo,
+                  title: b.title,
+                  reason: b.reason
+                }))
+              }
+            }
+          );
+        }
+
+        await connection.execute(
+          `UPDATE programs
+           SET status = 'closed', closed_at = NOW(), closed_by = ?, closure_note = ?, updated_by = ?, updated_at = NOW()
+           WHERE id = ?`,
+          [userId, closureNote, userId, id]
+        );
+        await connection.commit();
+      } catch (error) {
+        if (connection) await connection.rollback().catch(() => undefined);
+        if (error instanceof GraphQLError) throw error;
+        console.error('closeProgram error:', error);
+        throw new GraphQLError('Failed to close the program.', { extensions: { code: 'INTERNAL_SERVER_ERROR' } });
+      } finally {
+        if (connection) connection.release();
+      }
+
+      const [program] = await fetchPrograms({ id });
+
+      // Tell the program manager (in-app + email), unless they closed it themselves.
+      if (programRow.program_manager_id && String(programRow.program_manager_id) !== String(userId || '')) {
+        const title = 'Program closed';
+        const message = `The program "${programRow.name}" has been closed for the year. No new requisitions or budget changes can be made on it.`;
+        notifyUser({
+          userId: programRow.program_manager_id,
+          type: 'ProgramClosed',
+          title,
+          message,
+          entityType: 'Program',
+          entityId: id,
+          createdBy: userId,
+          email: {
+            subject: `${title}: ${programRow.name}`,
+            template: {
+              heading: title,
+              preheader: message,
+              paragraphs: [message],
+              details: [
+                { label: 'Program', value: programRow.name },
+                { label: 'Program budget', value: `UGX ${Number(program?.budgetAmount ?? programRow.budget_amount ?? 0).toLocaleString('en-US')}` },
+                { label: 'Accounted for', value: `UGX ${Number(program?.accountedTotal || 0).toLocaleString('en-US')}` },
+                { label: 'Requisitions', value: `${check.closedRequisitions} closed, ${check.rejectedRequisitions} rejected` },
+                { label: 'Closed by', value: program?.closedByName || '—' },
+                ...(closureNote ? [{ label: 'Note', value: closureNote }] : [])
+              ]
+            }
+          }
+        });
+      }
+
+      return {
+        success: true,
+        message: `"${programRow.name}" has been closed.`,
         program
       };
     }

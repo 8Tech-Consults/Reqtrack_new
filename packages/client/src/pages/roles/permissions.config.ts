@@ -28,6 +28,8 @@ export const MODULES_CONFIG: ModuleConfig[] = [
       { id: "can_delete_programs", label: "Can Delete programs" },
       { id: "can_view_programs", label: "Can View programs" },
       { id: "can_view_own_programs", label: "Can View Own programs" },
+      { id: "can_close_program", label: "Can Close programs (end of year)" },
+      { id: "can_close_program", label: "Can Close programs" },
     ],
   },
   {

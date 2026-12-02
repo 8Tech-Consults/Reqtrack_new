@@ -123,6 +123,9 @@ const requisitionsTypeDefs = `#graphql
     createRequisition(input: RequisitionInput!): RequisitionMutationResponse!
     updateRequisitionStatus(id: ID!, status: String!, reason: String): Requisition!
     deleteRequisition(id: ID!): Boolean!
+
+    # print the requisition, accountability and all attached documents 
+    # printRequisitionDocuments(id: ID!): RequisitionMutationResponse!
   }
 `;
 

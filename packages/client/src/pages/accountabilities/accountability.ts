@@ -36,6 +36,8 @@ export interface Accountability {
   attachments: string[] | null;
   totalAccountedAmount: number;
   varianceAmount: number;
+  /** Deposit receipt for the unspent balance (required to submit when varianceAmount > 0). */
+  varianceReceiptName?: string | null;
   reviewedAt: string | null;
   reviewNotes: string | null;
   createdAt: string;
@@ -64,4 +66,5 @@ export interface AccountabilityInput {
   status: AccountabilityStatus | null;
   summary: string | null;
   narrativeReport?: File | null;
+  varianceReceipt?: File | null;
 }

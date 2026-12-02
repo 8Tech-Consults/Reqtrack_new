@@ -58,6 +58,7 @@ export function AccountabilitySection({ requisitionId, requisitionAmountRequeste
       <AccountabilityForm
         requisitionId={requisitionId}
         requisitionItems={requisitionItems}
+        requestedAmount={requisitionAmountRequested}
         existing={mode === 'edit' ? accountability : null}
         onSaved={() => { setMode('view'); refetch(); }}
         onCancel={() => setMode('view')}

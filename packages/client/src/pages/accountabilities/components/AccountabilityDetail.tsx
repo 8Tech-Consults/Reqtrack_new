@@ -9,6 +9,7 @@ import { UPDATE_ACCOUNTABILITY_STATUS } from '@/gql/accountabilities';
 import { useAuthContext } from '@/auth';
 import { getPermissionsFromToken } from '@/utils/permissions';
 import { toFriendlyErrorMessage } from '@/utils';
+import { VarianceReceiptDialog, needsVarianceReceipt } from './VarianceReceiptDialog';
 
 const ACCOUNTABILITY_QUERY = gql`
   query Accountability($id: ID!) {
@@ -22,6 +23,7 @@ const ACCOUNTABILITY_QUERY = gql`
       attachments
       totalAccountedAmount
       varianceAmount
+      varianceReceiptName
       reviewedAt
       reviewNotes
       createdAt
@@ -81,6 +83,66 @@ function FileLink({ label, name, baseUrl }: { label: string; name: string | null
   );
 }
 
+const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i;
+
+// Shown to the reviewer while closing: the unspent balance and its deposit receipt,
+// so they can confirm the money was returned before closing the accountability.
+function DepositReceiptCheck({
+  varianceAmount,
+  receiptName,
+  baseUrl,
+}: {
+  varianceAmount: number;
+  receiptName: string | null;
+  baseUrl: string;
+}) {
+  if (!receiptName) {
+    return (
+      <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+        <p className="text-sm font-semibold text-amber-800">No deposit receipt attached</p>
+        <p className="mt-0.5 text-xs text-amber-700">
+          {formatMoney(varianceAmount)} of the requested amount was not spent, but no deposit receipt for the returned
+          balance is on file (this accountability was submitted before receipts were required). Consider requesting
+          additional information instead of closing.
+        </p>
+      </div>
+    );
+  }
+
+  const url = `${baseUrl}/accountability_docs/${receiptName}`;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <p className="text-xs font-medium text-slate-500">Deposit receipt for unspent balance</p>
+          <p className="text-sm font-semibold text-slate-900">
+            {needsVarianceReceipt(varianceAmount) ? `${formatMoney(varianceAmount)} to be returned` : 'Receipt on file'}
+          </p>
+        </div>
+        <a
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 hover:bg-slate-50"
+        >
+          Open receipt
+        </a>
+      </div>
+      {IMAGE_EXTENSIONS.test(receiptName) ? (
+        <a href={url} target="_blank" rel="noopener noreferrer" className="mt-3 block">
+          <img
+            src={url}
+            alt="Deposit receipt"
+            className="max-h-64 w-full rounded-md border border-slate-200 bg-white object-contain"
+          />
+        </a>
+      ) : (
+        <p className="mt-2 text-xs text-slate-500">Check that the deposited amount matches the balance before closing.</p>
+      )}
+    </div>
+  );
+}
+
 export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, fileBaseUrl }: Props) {
   const { data, loading, error, refetch } = useQuery<
     { accountability: Accountability | null },
@@ -93,16 +155,18 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
 
   const [pendingAction, setPendingAction] = useState<AccountabilityStatus | null>(null);
   const [reviewNotes, setReviewNotes] = useState('');
+  const [receiptDialogOpen, setReceiptDialogOpen] = useState(false);
 
   const [updateStatus, { loading: updatingStatus }] = useMutation<
     { updateAccountabilityStatus: { id: string; status: string } },
-    { id: string; status: string; notes?: string }
+    { id: string; status: string; notes?: string; varianceReceipt?: File | null }
   >(UPDATE_ACCOUNTABILITY_STATUS, {
     refetchQueries: ['Requisitions'],
     onCompleted: () => {
       toast.success('Accountability updated successfully');
       setPendingAction(null);
       setReviewNotes('');
+      setReceiptDialogOpen(false);
       refetch();
     },
     onError: (err) => {
@@ -110,8 +174,27 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
     },
   });
 
-  const submitForReview = (current: AccountabilityStatus) => {
-    updateStatus({ variables: { id, status: current === 'Amend' ? 'Amended' : 'Pending' } });
+  const submitStatusFor = (current: AccountabilityStatus) => (current === 'Amend' ? 'Amended' : 'Pending');
+
+  // Unspent money (variance above zero) must be returned: ask for the deposit
+  // receipt before submitting. Otherwise submit straight away.
+  const submitForReview = (record: Accountability) => {
+    if (needsVarianceReceipt(record.varianceAmount)) {
+      setReceiptDialogOpen(true);
+      return;
+    }
+    updateStatus({ variables: { id, status: submitStatusFor(record.status) } });
+  };
+
+  const submitWithReceipt = (record: Accountability, file: File | null) => {
+    updateStatus({
+      variables: {
+        id,
+        status: submitStatusFor(record.status),
+        // null = keep the receipt already on file
+        ...(file ? { varianceReceipt: file } : {}),
+      },
+    });
   };
 
   const confirmReview = () => {
@@ -185,7 +268,7 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
         </div>
         <div className="rounded-lg border border-slate-200 p-3">
           <p className="text-xs font-medium text-slate-500">Variance</p>
-          <p className={`text-base font-semibold ${a.varianceAmount < 0 ? 'text-red-600' : 'text-slate-900'}`}>
+          <p className={`text-base font-semibold ${a.varianceAmount > 0 ? 'text-red-600' : 'text-blue-500'}`}>
             {formatMoney(a.varianceAmount)}
           </p>
         </div>
@@ -195,6 +278,12 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
           {a.reviewedAt && <p className="text-xs text-slate-400">{formatDate(a.reviewedAt)}</p>}
         </div>
       </div>
+
+      {(a.varianceReceiptName || needsVarianceReceipt(a.varianceAmount)) && (
+        <div className="rounded-lg border border-slate-200 p-3">
+          <FileLink label="Deposit receipt for unspent balance" name={a.varianceReceiptName ?? null} baseUrl={fileBaseUrl} />
+        </div>
+      )}
 
       {a.reviewNotes && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
@@ -224,10 +313,11 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
       </div>
 
       {canSubmit && (
+        
         <div className="flex justify-end gap-2">
           <button
             type="button"
-            onClick={() => submitForReview(a.status)}
+            onClick={() => submitForReview(a)}
             disabled={updatingStatus}
             className="rounded-lg bg-green-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50"
           >
@@ -236,12 +326,29 @@ export function AccountabilityDetail({ id, requestedAmount, onBack, onEdit, file
         </div>
       )}
 
+      <VarianceReceiptDialog
+        open={receiptDialogOpen}
+        varianceAmount={a.varianceAmount}
+        existingName={a.varianceReceiptName}
+        submitting={updatingStatus}
+        submitLabel={a.status === 'Amend' ? 'Resubmit Accountability' : 'Submit Accountability'}
+        onCancel={() => setReceiptDialogOpen(false)}
+        onConfirm={(file) => submitWithReceipt(a, file)}
+      />
+
       {canReview && (
         <div className="rounded-lg border border-slate-200 p-4 space-y-3">
           <h3 className="text-sm font-semibold text-slate-900">Review</h3>
 
           {pendingAction ? (
             <div className="space-y-3">
+              {pendingAction === 'Closed' && (a.varianceReceiptName || needsVarianceReceipt(a.varianceAmount)) && (
+                <DepositReceiptCheck
+                  varianceAmount={a.varianceAmount}
+                  receiptName={a.varianceReceiptName ?? null}
+                  baseUrl={fileBaseUrl}
+                />
+              )}
               <p className="text-sm font-medium text-slate-700">
                 {pendingAction === 'Amend'
                   ? 'Describe what additional information is needed:'

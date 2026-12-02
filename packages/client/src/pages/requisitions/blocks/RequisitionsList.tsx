@@ -252,7 +252,7 @@ const RequisitionsList = ({
         setEditOpen(false);
         if (onCreateOpenChange) onCreateOpenChange(false);
         toast.success(
-          result?.data?.createRequisition?.message || `Requisition ${id ? 'updated' : 'created'} successfully!`
+          result?.data?.createRequisition?.message || `Requisition ${id ? 'updated' : 'submitted'} successfully!`
         );
       } catch (error: any) {
         toast.error(toFriendlyErrorMessage(error, 'Unable to save this requisition. Please try again.'));

@@ -69,7 +69,11 @@ const RequisitionFormSheet = ({ open, onOpenChange, initialValues, onSave, savin
   const { data, refetch: refetchPrograms } = useQuery<{ programs: ProgramRecord[] }>(GET_PROGRAMS, {
     fetchPolicy: 'network-only',
   });
-  const programOptions = data?.programs || [];
+  // Requisitions can only be raised on active programs; a closed program is kept
+  // only when it's the one already selected (opening an existing requisition).
+  const programOptions = (data?.programs || []).filter(
+    (program) => program.status !== 'closed' || program.id === projectYearId
+  );
 
   const [showNewBudgetLine, setShowNewBudgetLine] = useState(false);
   const [newBudgetLineName, setNewBudgetLineName] = useState('');

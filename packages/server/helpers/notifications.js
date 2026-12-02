@@ -81,6 +81,9 @@ export async function notifyUsersWithPermission({
   excludeUserId = null,
   // Users already told by another notification (e.g. by role), so they don't get two.
   excludeUserIds = [],
+  // Optional { subject, template }: also send each recipient a branded email
+  // (greeted by name). Emails go out in the background and never throw.
+  email = null,
   ...notification
 }) {
   const skip = new Set([excludeUserId, ...excludeUserIds].filter(Boolean).map(String));
@@ -94,7 +97,7 @@ export async function notifyUsersWithPermission({
     );
   } catch (error) {
     console.error("notifyUsersWithPermission failed to load recipients:", error.message);
-    return;
+    return [];
   }
 
   const recipientIds = rows
@@ -102,7 +105,8 @@ export async function notifyUsersWithPermission({
     .filter((row) => hasPermission(tryParseJSON(tryParseJSON(row.permissions)), permissionKey))
     .map((row) => row.id);
 
-  await Promise.all(recipientIds.map((userId) => notifyUser({ userId, ...notification })));
+  await Promise.all(recipientIds.map((userId) => notifyUser({ userId, ...notification, email })));
+  return recipientIds;
 }
 
 /**

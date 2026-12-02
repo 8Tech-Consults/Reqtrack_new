@@ -14,6 +14,7 @@ export const GET_ACCOUNTABILITIES = gql`
       attachments
       totalAccountedAmount
       varianceAmount
+      varianceReceiptName
       reviewedAt
       reviewNotes
       createdAt
@@ -47,8 +48,8 @@ export const SAVE_ACCOUNTABILITY = gql`
 `;
 
 export const UPDATE_ACCOUNTABILITY_STATUS = gql`
-  mutation UpdateAccountabilityStatus($id: ID!, $status: String!, $notes: String) {
-    updateAccountabilityStatus(id: $id, status: $status, notes: $notes) {
+  mutation UpdateAccountabilityStatus($id: ID!, $status: String!, $notes: String, $varianceReceipt: Upload) {
+    updateAccountabilityStatus(id: $id, status: $status, notes: $notes, varianceReceipt: $varianceReceipt) {
       id
       status
       reviewedAt

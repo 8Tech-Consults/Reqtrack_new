@@ -17,6 +17,26 @@ const FILE_FIELDS = [
   ['receipt', 'receipt_name'],
 ];
 
+// A positive variance (requested - accounted) is money that wasn't spent and has
+// to be returned: the reporter must attach the deposit receipt to submit. Anything
+// under half a shilling is treated as zero (rounding).
+const VARIANCE_EPSILON = 0.5;
+const VARIANCE_RECEIPT_MAX_BYTES = 5 * 1024 * 1024;
+const VARIANCE_RECEIPT_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.heic'];
+const formatUgx = (value) => `UGX ${Math.round(Number(value) || 0).toLocaleString('en-US')}`;
+const varianceReceiptRequiredError = (variance) =>
+  new GraphQLError(
+    `${formatUgx(variance)} of the requested amount was not spent. Upload the deposit receipt for the returned balance before submitting.`,
+    { extensions: { code: 'VARIANCE_RECEIPT_REQUIRED', varianceAmount: Number(variance) } }
+  );
+const assertVarianceReceiptFile = async (file) => {
+  const upload = await file;
+  const extension = String(upload?.filename || '').toLowerCase().match(/\.[^.]+$/)?.[0] || '';
+  if (!VARIANCE_RECEIPT_EXTENSIONS.includes(extension)) {
+    throw new GraphQLError('The deposit receipt must be a PDF or an image.', { extensions: { code: 'BAD_USER_INPUT' } });
+  }
+};
+
 // The narrative report is an uploaded document, capped at 2 MB.
 const NARRATIVE_MAX_BYTES = 2 * 1024 * 1024;
 const NARRATIVE_EXTENSIONS = ['.pdf', '.doc', '.docx'];
@@ -73,6 +93,7 @@ const mapRecord = (row) => ({
   attachments: parseAttachments(row.attachments),
   totalAccountedAmount: toNumber(row.total_accounted_amount, 0),
   varianceAmount: toNumber(row.variance_amount, 0),
+  varianceReceiptName: row.variance_receipt_name || null,
   reviewedAt: toIso(row.reviewed_at) || null,
   reviewNotes: row.review_notes || null,
   reviewedById: row.reviewed_by ? String(row.reviewed_by) : null,
@@ -104,19 +125,70 @@ const canSeeAll = (user) =>
   (hasPermission(user.permissions, 'can_view_requisitions') &&
     !hasPermission(user.permissions, 'can_view_own_requisitions'));
 
-const notifyReviewers = ({ requisitionId, userId, resubmitted }) =>
-  notifyUsersWithPermission({
-    permissionKey: 'can_review_accountability',
-    excludeUserId: userId,
-    type: resubmitted ? 'AccountabilityAmended' : 'AccountabilitySubmitted',
-    title: resubmitted ? 'Accountability resubmitted' : 'Accountability submitted',
-    message: resubmitted
+// Tell everyone who reviews accountabilities: in-app notification + branded email.
+// Runs in the background and never throws.
+const notifyReviewers = ({ requisitionId, userId, resubmitted, origin = null }) =>
+  (async () => {
+    const [[info]] = await db
+      .execute(
+        `SELECT r.requisition_no, r.title, r.total_requested_amount, u.name AS reporter_name,
+                a.total_accounted_amount, a.variance_amount, a.variance_receipt_name
+         FROM requisitions r
+         LEFT JOIN accountability_records a ON a.requisition_id = r.id
+         LEFT JOIN users u ON u.id = a.reported_by
+         WHERE r.id = ?
+         ORDER BY a.updated_at DESC
+         LIMIT 1`,
+        [requisitionId]
+      )
+      .catch(() => [[null]]);
+
+    const title = resubmitted ? 'Accountability resubmitted' : 'Accountability submitted';
+    const message = resubmitted
       ? 'An accountability report was updated with the requested information and is ready for review.'
-      : 'An accountability report was submitted and is ready for review.',
-    entityType: 'Accountability',
-    entityId: requisitionId,
-    createdBy: userId,
-  });
+      : 'An accountability report was submitted and is ready for review.';
+    const variance = toNumber(info?.variance_amount, 0);
+    const clientUrl = String(process.env.CLIENT_URL || origin || '').replace(/\/+$/, '');
+
+    await notifyUsersWithPermission({
+      permissionKey: 'can_review_accountability',
+      excludeUserId: userId,
+      type: resubmitted ? 'AccountabilityAmended' : 'AccountabilitySubmitted',
+      title,
+      message,
+      entityType: 'Accountability',
+      entityId: requisitionId,
+      createdBy: userId,
+      email: {
+        subject: `${title}${info?.requisition_no ? `: ${info.requisition_no}` : ''}`,
+        template: {
+          heading: title,
+          preheader: message,
+          paragraphs: [
+            `${info?.reporter_name || 'A staff member'} ${resubmitted ? 'has updated an accountability report with the requested information' : 'has submitted an accountability report'}. It is ready for your review.`,
+          ],
+          ...(variance > VARIANCE_EPSILON
+            ? {
+                callout: info?.variance_receipt_name
+                  ? { tone: 'info', text: `${formatUgx(variance)} was not spent; the deposit receipt for the returned balance is attached to the accountability.` }
+                  : { tone: 'warning', text: `${formatUgx(variance)} was not spent and no deposit receipt is attached yet.` },
+              }
+            : {}),
+          details: [
+            { label: 'Requisition', value: info?.requisition_no || '—' },
+            { label: 'Title', value: info?.title || '—' },
+            { label: 'Reported by', value: info?.reporter_name || '—' },
+            { label: 'Amount requested', value: formatUgx(info?.total_requested_amount) },
+            { label: 'Amount accounted', value: formatUgx(info?.total_accounted_amount) },
+            { label: 'Variance', value: formatUgx(variance) },
+          ],
+          ...(clientUrl
+            ? { action: { label: 'Review accountability', url: `${clientUrl}/requisitions/${requisitionId}/accountability` } }
+            : {}),
+        },
+      },
+    });
+  })().catch((error) => console.error('notifyReviewers failed:', error.message));
 
 // ─── Resolvers ────────────────────────────────────────────────────────────────
 
@@ -210,7 +282,7 @@ const accountabilityResolvers = {
 
   Mutation: {
     saveAccountability: async (_parent, { input }, context) => {
-      const { id, requisitionId, reportDate, summary, narrativeReport, status, items } = input;
+      const { id, requisitionId, reportDate, summary, narrativeReport, varianceReceipt, status, items } = input;
 
       const userId = requireUser(context).id;
 
@@ -231,7 +303,7 @@ const accountabilityResolvers = {
       let existing = null;
       if (id) {
         const [[row]] = await db.execute(
-          `SELECT id, requisition_id, reported_by, status, narrative_report FROM accountability_records WHERE id = ? LIMIT 1`,
+          `SELECT id, requisition_id, reported_by, status, narrative_report, variance_receipt_name FROM accountability_records WHERE id = ? LIMIT 1`,
           [id]
         );
         if (!row || String(row.requisition_id) !== String(requisitionId)) {
@@ -304,6 +376,14 @@ const accountabilityResolvers = {
       // Variance against the linked requisition's total
       const varianceAmount = toNumber(reqRow.total_requested_amount, 0) - totalAccountedAmount;
 
+      // Unspent money must be returned: a submission needs the deposit receipt
+      // (uploaded now or already on file). Drafts may be saved without it.
+      const hasVarianceReceipt = Boolean(varianceReceipt) || Boolean(existing?.variance_receipt_name);
+      if (submitting && varianceAmount > VARIANCE_EPSILON && !hasVarianceReceipt) {
+        throw varianceReceiptRequiredError(varianceAmount);
+      }
+      if (varianceReceipt) await assertVarianceReceiptFile(varianceReceipt);
+
       const connection = await db.getConnection();
       try {
         await connection.beginTransaction();
@@ -314,6 +394,13 @@ const accountabilityResolvers = {
               file: narrativeReport,
               subdir: 'accountability_docs',
               maxSize: NARRATIVE_MAX_BYTES,
+            })
+          : null;
+        const varianceReceiptInfo = varianceReceipt
+          ? await saveUpload({
+              file: varianceReceipt,
+              subdir: 'accountability_docs',
+              maxSize: VARIANCE_RECEIPT_MAX_BYTES,
             })
           : null;
 
@@ -327,6 +414,7 @@ const accountabilityResolvers = {
             report_date: reportDate || null,
             summary: summary || null,
             ...(narrativeInfo ? { narrative_report: narrativeInfo.filename } : {}),
+            ...(varianceReceiptInfo ? { variance_receipt_name: varianceReceiptInfo.filename } : {}),
             total_accounted_amount: totalAccountedAmount,
             variance_amount: varianceAmount,
             updated_at: new Date(),
@@ -389,7 +477,7 @@ const accountabilityResolvers = {
         await connection.commit();
 
         if (submitting) {
-          notifyReviewers({ requisitionId, userId, resubmitted: nextStatus === 'Amended' });
+          notifyReviewers({ requisitionId, userId, resubmitted: nextStatus === 'Amended', origin: context?.req?.headers?.origin });
         }
 
         const [[saved]] = await db.execute(
@@ -412,7 +500,7 @@ const accountabilityResolvers = {
       }
     },
 
-    updateAccountabilityStatus: async (_parent, { id, status, notes }, context) => {
+    updateAccountabilityStatus: async (_parent, { id, status, notes, varianceReceipt }, context) => {
       const user = requireUser(context);
       const userId = user.id;
       const isReview = REVIEW_STATUSES.includes(status);
@@ -426,7 +514,8 @@ const accountabilityResolvers = {
       }
 
       const [[current]] = await db.execute(
-        `SELECT requisition_id, reported_by, status, narrative_report FROM accountability_records WHERE id = ? LIMIT 1`,
+        `SELECT requisition_id, reported_by, status, narrative_report, variance_amount, variance_receipt_name
+         FROM accountability_records WHERE id = ? LIMIT 1`,
         [id]
       );
       if (!current) {
@@ -462,6 +551,12 @@ const accountabilityResolvers = {
             extensions: { code: 'BAD_USER_INPUT' },
           });
         }
+        // Same rule as saving with submit: unspent money needs its deposit receipt.
+        const variance = toNumber(current.variance_amount, 0);
+        if (variance > VARIANCE_EPSILON && !varianceReceipt && !current.variance_receipt_name) {
+          throw varianceReceiptRequiredError(variance);
+        }
+        if (varianceReceipt) await assertVarianceReceiptFile(varianceReceipt);
       }
 
       const updateFields = [
@@ -473,6 +568,16 @@ const accountabilityResolvers = {
       if (notes) {
         updateFields.push('review_notes = ?');
         values.push(notes);
+      }
+      // The reporter attached (or replaced) the deposit receipt while submitting.
+      if (!isReview && varianceReceipt) {
+        const receiptInfo = await saveUpload({
+          file: varianceReceipt,
+          subdir: 'accountability_docs',
+          maxSize: VARIANCE_RECEIPT_MAX_BYTES,
+        });
+        updateFields.push('variance_receipt_name = ?');
+        values.push(receiptInfo.filename);
       }
       if (isReview) {
         updateFields.push('reviewed_by = ?', 'reviewed_at = CURRENT_TIMESTAMP');
@@ -501,22 +606,81 @@ const accountabilityResolvers = {
           requisitionId: current.requisition_id,
           userId,
           resubmitted: status === 'Amended',
+          origin: context?.req?.headers?.origin,
         });
       }
 
-      if (isReview && current.reported_by && current.requisition_id) {
-        notifyUser({
-          userId: current.reported_by,
-          type: `Accountability${status}`,
-          title: status === 'Closed' ? 'Accountability closed' : 'Accountability needs more information',
-          message:
-            status === 'Closed'
-              ? 'Your accountability report was reviewed and closed.'
-              : `Additional information was requested on your accountability report.${notes ? ` Note: ${notes}` : ''}`,
-          entityType: 'Accountability',
-          entityId: current.requisition_id,
-          createdBy: userId || null,
-        });
+      // Tell the requisition's owner the review decision: in-app notification + email.
+      // (The owner normally reported the accountability too; fall back to the reporter.)
+      if (isReview && current.requisition_id) {
+        const reviewNote = String(notes || '').trim();
+        const origin = context?.req?.headers?.origin;
+        void (async () => {
+          const [[info]] = await db
+            .execute(
+              `SELECT r.requested_by, r.requisition_no, r.title, r.total_requested_amount,
+                      a.total_accounted_amount, a.variance_amount
+               FROM requisitions r
+               LEFT JOIN accountability_records a ON a.id = ?
+               WHERE r.id = ? LIMIT 1`,
+              [id, current.requisition_id]
+            )
+            .catch(() => [[null]]);
+          const ownerId = info?.requested_by || current.reported_by;
+          if (!ownerId || sameUser(ownerId, userId)) return;
+
+          const closed = status === 'Closed';
+          const reviewerName = await db
+            .execute(`SELECT name FROM users WHERE id = ? LIMIT 1`, [userId])
+            .then(([[row]]) => row?.name || null)
+            .catch(() => null);
+          const label = info?.requisition_no ? `${info.title} (${info.requisition_no})` : 'your requisition';
+          const title = closed ? 'Accountability closed' : 'Accountability needs more information';
+          const message = closed
+            ? `Your accountability report for ${label} was reviewed and closed.`
+            : `Additional information was requested on your accountability report for ${label}.${reviewNote ? ` Note: ${reviewNote}` : ''}`;
+          const clientUrl = String(process.env.CLIENT_URL || origin || '').replace(/\/+$/, '');
+
+          await notifyUser({
+            userId: ownerId,
+            type: `Accountability${status}`,
+            title,
+            message,
+            entityType: 'Accountability',
+            entityId: current.requisition_id,
+            createdBy: userId || null,
+            email: {
+              subject: `${title}${info?.requisition_no ? `: ${info.requisition_no}` : ''}`,
+              template: {
+                heading: title,
+                preheader: message,
+                paragraphs: [
+                  closed
+                    ? `${reviewerName || 'Finance'} has reviewed and closed your accountability report. No further action is needed.`
+                    : `${reviewerName || 'Finance'} has reviewed your accountability report and needs more information before it can be closed. Please update the accountability and resubmit it.`,
+                ],
+                ...(reviewNote
+                  ? { callout: { tone: closed ? 'success' : 'warning', text: `${closed ? 'Reviewer notes' : 'What is needed'}: ${reviewNote}` } }
+                  : {}),
+                details: [
+                  { label: 'Requisition', value: info?.requisition_no || '—' },
+                  { label: 'Title', value: info?.title || '—' },
+                  { label: 'Amount requested', value: formatUgx(info?.total_requested_amount) },
+                  { label: 'Amount accounted', value: formatUgx(info?.total_accounted_amount) },
+                  { label: 'Reviewed by', value: reviewerName || '—' },
+                ],
+                ...(clientUrl
+                  ? {
+                      action: {
+                        label: closed ? 'View accountability' : 'Update accountability',
+                        url: `${clientUrl}/requisitions/${current.requisition_id}/accountability`,
+                      },
+                    }
+                  : {}),
+              },
+            },
+          });
+        })().catch((error) => console.error('Accountability review notification failed:', error.message));
       }
 
       const [[updated]] = await db.execute(

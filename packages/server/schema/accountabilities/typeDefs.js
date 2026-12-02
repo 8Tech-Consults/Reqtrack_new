@@ -35,6 +35,8 @@ const accountabilitiesTypeDefs = `#graphql
     attachments: [String!]
     totalAccountedAmount: Float!
     varianceAmount: Float!
+    "Deposit receipt for the unspent balance; required to submit when varianceAmount is above zero."
+    varianceReceiptName: String
     reviewedBy: User
     reviewedAt: String
     reviewNotes: String
@@ -65,6 +67,8 @@ const accountabilitiesTypeDefs = `#graphql
     reportDate: String
     summary: String
     narrativeReport: Upload
+    "Deposit receipt for the unspent balance (required to submit when the variance is above zero)."
+    varianceReceipt: Upload
     status: String
     items: [AccountabilityItemInput!]!
   }
@@ -76,7 +80,8 @@ const accountabilitiesTypeDefs = `#graphql
 
   extend type Mutation {
     saveAccountability(input: AccountabilityInput!): AccountabilityMutationResponse!
-    updateAccountabilityStatus(id: ID!, status: String!, notes: String): AccountabilityRecord!
+    "varianceReceipt: the deposit receipt, needed when the reporter submits with a variance above zero and none is on file."
+    updateAccountabilityStatus(id: ID!, status: String!, notes: String, varianceReceipt: Upload): AccountabilityRecord!
     deleteAccountability(id: ID!): Boolean!
   }
 `;

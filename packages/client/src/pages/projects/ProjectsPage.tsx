@@ -1,7 +1,7 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, History, MoreVertical, Pencil, Trash2, Upload, X } from 'lucide-react';
+import { ChevronRight, CircleCheck, History, LoaderCircle, Lock, MoreVertical, Pencil, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
 import clsx from 'clsx';
-import { useMutation, useQuery } from '@apollo/client/react';
+import { useLazyQuery, useMutation, useQuery } from '@apollo/client/react';
 import { Container } from '@/components/container';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -24,11 +24,14 @@ import {
   SheetTitle
 } from '@/components/ui/sheet';
 import {
+  CLOSE_PROGRAM,
   CREATE_PROGRAM,
   DELETE_PROGRAM,
   GET_PROGRAM_MANAGERS,
   GET_PROGRAMS,
+  PROGRAM_CLOSURE_CHECK,
   ProgramBudgetLine,
+  ProgramClosureCheck,
   ProgramManager,
   ProgramRecord,
   ProgramBudgetUploadChange,
@@ -97,6 +100,23 @@ const BudgetLinePreviewRow = ({ change }: { change: ProgramBudgetUploadChange })
 
 const makeId = (prefix: string) => `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 const cloneProgram = (program: ProgramRecord): ProgramRecord => structuredClone(program);
+
+type ProgramStatusFilter = 'active' | 'closed' | 'all';
+const PROGRAM_STATUS_FILTERS: { value: ProgramStatusFilter; label: string }[] = [
+  { value: 'active', label: 'Active' },
+  { value: 'closed', label: 'Closed' },
+  { value: 'all', label: 'All' }
+];
+const isProgramClosed = (program?: { status?: string | null } | null) => program?.status === 'closed';
+// "Dec 2026" for list labels, "2 Dec 2026" for the closed banner.
+const formatClosedDate = (value?: string | null, withDay = false) => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('en-GB', withDay
+    ? { day: 'numeric', month: 'short', year: 'numeric' }
+    : { month: 'short', year: 'numeric' });
+};
 
 const REVISION_LABELS = ['Original', 'Revision I', 'Revision II'];
 const MAX_REVISION = REVISION_LABELS.length - 1;
@@ -264,6 +284,7 @@ export const ProjectsPage = () => {
   );
 
   const canStartRevision = Boolean(permissions.can_manage_programs || permissions.can_enter_budget);
+  const canCloseProgram = Boolean(permissions.can_close_program);
 
   const { loading, error, data, refetch } = useQuery<{ programs: ProgramRecord[] }>(GET_PROGRAMS, {
     fetchPolicy: 'network-only'
@@ -303,8 +324,35 @@ export const ProjectsPage = () => {
     awaitRefetchQueries: true
   });
 
-  const programs = data?.programs || [];
+  const [runClosureCheck, { data: closureData, loading: checkingClosure, error: closureCheckError }] = useLazyQuery<
+    { programClosureCheck: ProgramClosureCheck },
+    { programId: string }
+  >(PROGRAM_CLOSURE_CHECK, { fetchPolicy: 'network-only' });
+  const [closeProgram, { loading: closingProgram }] = useMutation<
+    { closeProgram: { success: boolean; message: string } },
+    { programId: string; note?: string | null }
+  >(CLOSE_PROGRAM, {
+    refetchQueries: [{ query: GET_PROGRAMS }],
+    awaitRefetchQueries: true
+  });
+  const [closeSheetOpen, setCloseSheetOpen] = useState(false);
+  const [closeNote, setCloseNote] = useState('');
+
+  const allPrograms = data?.programs || [];
   const managers = managerData?.programManagers || [];
+  const [statusFilter, setStatusFilter] = useState<ProgramStatusFilter>('active');
+  const programCounts = useMemo(() => ({
+    active: allPrograms.filter((program) => !isProgramClosed(program)).length,
+    closed: allPrograms.filter((program) => isProgramClosed(program)).length,
+    all: allPrograms.length
+  }), [allPrograms]);
+  // The list (and the default selection) only shows programs matching the filter.
+  const programs = useMemo(
+    () => allPrograms.filter((program) =>
+      statusFilter === 'all' ? true : statusFilter === 'closed' ? isProgramClosed(program) : !isProgramClosed(program)
+    ),
+    [allPrograms, statusFilter]
+  );
   const [revisionDialogOpen, setRevisionDialogOpen] = useState(false);
   const [revisionNote, setRevisionNote] = useState('');
   const [revisionBudget, setRevisionBudget] = useState('');
@@ -377,6 +425,9 @@ export const ProjectsPage = () => {
   }, [programs, selectedProgramId]);
 
   const selectedProgram = draftProgram;
+  // A closed program is read-only: hide every edit control for it.
+  const selectedClosed = isProgramClosed(selectedProgram);
+  const canEditSelected = canManagePrograms && !selectedClosed;
   // Budget review stage. Budget lines always hold the current stage's figures,
   // so every total below (including unsaved edits) is the latest review.
   const currentRevision = Number(selectedProgram?.currentRevision || 0);
@@ -391,6 +442,40 @@ export const ProjectsPage = () => {
     : currentBudgetTotal;
   // Remaining = program budget - what has been accounted for in accountabilities.
   const remainingBudget = programBudget - Number(selectedProgram?.accountedTotal || 0);
+
+  // Closure check results only count for the program they were run for.
+  const closureCheck =
+    closureData?.programClosureCheck && closureData.programClosureCheck.programId === selectedProgram?.id
+      ? closureData.programClosureCheck
+      : null;
+
+  const handleOpenCloseSheet = () => {
+    if (!selectedProgram) return;
+    if (structureDirty) {
+      toast.error('Save your changes before closing the program.');
+      return;
+    }
+    setCloseNote('');
+    setCloseSheetOpen(true);
+    void runClosureCheck({ variables: { programId: selectedProgram.id } });
+  };
+
+  const handleConfirmCloseProgram = async () => {
+    if (!selectedProgram || !closureCheck?.canClose) return;
+    try {
+      const result = await closeProgram({
+        variables: { programId: selectedProgram.id, note: closeNote.trim() || null }
+      });
+      toast.success(result.data?.closeProgram.message || 'Program closed.');
+      setCloseSheetOpen(false);
+      // The program now belongs under "Closed"; keep it selected and visible.
+      setStatusFilter((current) => (current === 'active' ? 'closed' : current));
+    } catch (closeError) {
+      toast.error(closeError instanceof Error ? closeError.message : 'Failed to close the program.');
+      // Something changed since the check (e.g. a new requisition) - show the latest state.
+      void runClosureCheck({ variables: { programId: selectedProgram.id } });
+    }
+  };
 
   const handleStartRevision = async () => {
     if (!selectedProgram) return;
@@ -943,9 +1028,40 @@ export const ProjectsPage = () => {
                 <h3 className="text-sm font-semibold text-slate-900">Programs</h3>
               </div>
 
+              <div
+                role="radiogroup"
+                aria-label="Filter programs by status"
+                className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1"
+              >
+                {PROGRAM_STATUS_FILTERS.map((filter) => (
+                  <button
+                    key={filter.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={statusFilter === filter.value}
+                    onClick={() => setStatusFilter(filter.value)}
+                    className={clsx(
+                      'rounded-md px-2 py-1.5 text-xs font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#2aaed3]',
+                      statusFilter === filter.value
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-500 hover:text-slate-700'
+                    )}
+                  >
+                    {filter.label}
+                    <span className="ml-1 font-normal text-slate-400">{programCounts[filter.value]}</span>
+                  </button>
+                ))}
+              </div>
+
               {programs.length === 0 ? (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3 text-xs text-slate-600">
-                  <p>No programs have been created yet.</p>
+                  <p>
+                    {allPrograms.length === 0
+                      ? 'No programs have been created yet.'
+                      : statusFilter === 'closed'
+                        ? 'No programs have been closed yet.'
+                        : 'No active programs.'}
+                  </p>
                 </div>
               ) : (
                 programs.map((program) => (
@@ -959,8 +1075,14 @@ export const ProjectsPage = () => {
                       <p className="text-xs text-slate-500 mt-1">
                         {formatMoney(program.budgetAmount)} · {program.programManagerName || 'Unassigned'}
                       </p>
+                      {isProgramClosed(program) && (
+                        <p className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                          <Lock size={10} />
+                          Closed{program.closedAt ? ` ${formatClosedDate(program.closedAt)}` : ''}
+                        </p>
+                      )}
                     </div>
-                    {canManagePrograms && (
+                    {canManagePrograms && !isProgramClosed(program) && (
                       <div onClick={(event) => event.stopPropagation()} className="shrink-0">
                         <RowActionsMenu
                           editLabel="Edit"
@@ -1029,6 +1151,10 @@ export const ProjectsPage = () => {
                               </button>
                             </div>
                           </div>
+                        ) : selectedClosed ? (
+                          selectedProgram.description && (
+                            <p className="mt-2 max-w-2xl text-sm text-slate-500">{selectedProgram.description}</p>
+                          )
                         ) : (
                           <button
                             type="button"
@@ -1051,7 +1177,7 @@ export const ProjectsPage = () => {
                           <History size={12} />
                           {revisionLabel(currentRevision)}
                         </span>
-                        {canStartRevision && currentRevision < MAX_REVISION && (
+                        {canStartRevision && !selectedClosed && currentRevision < MAX_REVISION && (
                           <button
                             type="button"
                             className="btn btn-sm btn-light gap-1.5"
@@ -1064,7 +1190,17 @@ export const ProjectsPage = () => {
                             Start {revisionLabel(currentRevision + 1)}
                           </button>
                         )}
-                        {canManagePrograms && (
+                        {canCloseProgram && !selectedClosed && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-light gap-1.5"
+                            onClick={handleOpenCloseSheet}
+                          >
+                            <Lock size={14} />
+                            Close program
+                          </button>
+                        )}
+                        {canEditSelected && (
                           <button
                             type="button"
                             className="btn btn-sm btn-light gap-1.5"
@@ -1076,6 +1212,24 @@ export const ProjectsPage = () => {
                         )}
                       </div>
                     </div>
+
+                    {selectedClosed && (
+                      <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                        <Lock size={16} className="mt-0.5 shrink-0 text-slate-500" />
+                        <div>
+                          <p className="font-semibold text-slate-800">
+                            Closed{selectedProgram.closedAt ? ` on ${formatClosedDate(selectedProgram.closedAt, true)}` : ''}
+                            {selectedProgram.closedByName ? ` by ${selectedProgram.closedByName}` : ''}
+                          </p>
+                          <p className="mt-0.5 text-xs">
+                            This program is read-only. No new requisitions or budget changes can be made.
+                          </p>
+                          {selectedProgram.closureNote && (
+                            <p className="mt-1 text-xs italic">“{selectedProgram.closureNote}”</p>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     <dl className="mt-5 grid gap-3 sm:grid-cols-3">
                       <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3">
@@ -1200,7 +1354,7 @@ export const ProjectsPage = () => {
                         </p>
                       </div>
 
-                      {canManagePrograms && !selectedActivity && (
+                      {canEditSelected && !selectedActivity && (
                         <button
                           type="button"
                           className="btn btn-primary"
@@ -1227,7 +1381,7 @@ export const ProjectsPage = () => {
                         </button>
                       )}
 
-                      {canManagePrograms && selectedActivity && (
+                      {canEditSelected && selectedActivity && (
                         <button
                           type="button"
                           className="btn btn-primary"
@@ -1273,7 +1427,7 @@ export const ProjectsPage = () => {
                                     <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Total</p>
                                     <p className="text-sm font-bold text-[#172550]">{formatMoney(budgetLine.totalAmount)}</p>
                                   </div>
-                                  {canManagePrograms && (
+                                  {canEditSelected && (
                                     <RowActionsMenu
                                       editLabel="Edit budget item"
                                       onEdit={() => {
@@ -1309,7 +1463,7 @@ export const ProjectsPage = () => {
                               <p className="mt-1 truncate text-sm font-bold text-slate-900">{activity.name}</p>
                               <p className="mt-1 text-xs text-slate-500">{activity.budgetLines.length} budget items · {formatMoney(activityTotal(activity))}</p>
                             </button>
-                            {canManagePrograms && (
+                            {canEditSelected && (
                               <RowActionsMenu
                                 onEdit={() => setNodeEditor({ mode: 'edit', kind: 'activity', name: activity.name, outcomeId: selectedOutcome.id, outputId: selectedOutput.id, activityId: activity.id })}
                                 onRemove={() => removeActivity(selectedOutcome.id, selectedOutput.id, activity.id)}
@@ -1330,7 +1484,7 @@ export const ProjectsPage = () => {
                               <p className="mt-1 truncate text-sm font-bold text-slate-900">{output.name}</p>
                               <p className="mt-1 text-xs text-slate-500">{output.activities.length} activities · {formatMoney(outputTotal(output))}</p>
                             </button>
-                            {canManagePrograms && (
+                            {canEditSelected && (
                               <RowActionsMenu
                                 onEdit={() => setNodeEditor({ mode: 'edit', kind: 'output', name: output.name, outcomeId: selectedOutcome.id, outputId: output.id })}
                                 onRemove={() => removeOutput(selectedOutcome.id, output.id)}
@@ -1351,7 +1505,7 @@ export const ProjectsPage = () => {
                               <p className="mt-1 truncate text-sm font-bold text-slate-900">{activity.name}</p>
                               <p className="mt-1 text-xs text-slate-500">{activity.budgetLines.length} budget items · {formatMoney(activityTotal(activity))}</p>
                             </button>
-                            {canManagePrograms && (
+                            {canEditSelected && (
                               <RowActionsMenu
                                 onEdit={() => setNodeEditor({ mode: 'edit', kind: 'activity', name: activity.name, outcomeId: adminOutcome.id, outputId: adminOutput.id, activityId: activity.id })}
                                 onRemove={() => removeActivity(adminOutcome.id, adminOutput.id, activity.id)}
@@ -1374,7 +1528,7 @@ export const ProjectsPage = () => {
                                 <p className="mt-1 truncate text-sm font-bold text-slate-900">{outcome.name}</p>
                                 <p className="mt-1 text-xs text-slate-500">{outcome.outputs.length} outputs · {activityCount} activities · {formatMoney(outcomeTotal(outcome))}</p>
                               </button>
-                              {canManagePrograms && (
+                              {canEditSelected && (
                                 <RowActionsMenu
                                   onEdit={() => setNodeEditor({ mode: 'edit', kind: 'outcome', name: outcome.name, outcomeId: outcome.id })}
                                   onRemove={() => removeOutcome(outcome.id)}
@@ -1747,6 +1901,145 @@ export const ProjectsPage = () => {
           </div>
         </DialogContent>
       </Dialog>
+
+      <Sheet open={closeSheetOpen} onOpenChange={setCloseSheetOpen}>
+        <SheetContent side="right" className="flex h-full w-full flex-col p-0 sm:max-w-[620px]">
+          <div className="border-b bg-slate-50/50 p-6">
+            <SheetHeader>
+              <SheetTitle>Close program</SheetTitle>
+              <SheetDescription>
+                {selectedProgram
+                  ? `Close “${selectedProgram.name}” at the end of the year. Every requisition must be finished first.`
+                  : 'Select a program first.'}
+              </SheetDescription>
+            </SheetHeader>
+          </div>
+
+          <div className="flex-1 space-y-4 overflow-y-auto p-6">
+            {checkingClosure && !closureCheck ? (
+              <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">
+                <LoaderCircle size={16} className="animate-spin" />
+                Checking the program's requisitions…
+              </div>
+            ) : closureCheckError && !closureCheck ? (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+                Couldn't check the program: {closureCheckError.message}
+              </div>
+            ) : closureCheck ? (
+              <>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    { label: 'Requisitions', value: closureCheck.totalRequisitions, tone: 'text-slate-800' },
+                    { label: 'Closed', value: closureCheck.closedRequisitions, tone: 'text-emerald-700' },
+                    { label: 'Rejected', value: closureCheck.rejectedRequisitions, tone: 'text-slate-500' },
+                    {
+                      label: 'Still open',
+                      value: closureCheck.blockers.length,
+                      tone: closureCheck.blockers.length ? 'text-rose-600' : 'text-emerald-700'
+                    }
+                  ].map((stat) => (
+                    <div key={stat.label} className="rounded-lg bg-slate-50 p-2.5">
+                      <p className={clsx('text-lg font-semibold', stat.tone)}>{stat.value}</p>
+                      <p className="text-[11px] text-slate-500">{stat.label}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {closureCheck.blockers.length ? (
+                  <div className="space-y-3">
+                    <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+                      <TriangleAlert size={16} className="mt-0.5 shrink-0" />
+                      <p>
+                        {closureCheck.blockers.length === 1
+                          ? '1 requisition is still open.'
+                          : `${closureCheck.blockers.length} requisitions are still open.`}{' '}
+                        Each needs its accountability submitted and closed (or must be rejected) before the program can be closed.
+                      </p>
+                    </div>
+
+                    <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                      {closureCheck.blockers.map((blocker) => (
+                        <li key={blocker.requisitionId} className="flex items-start justify-between gap-3 p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-slate-900">
+                              {blocker.requisitionNo ? `${blocker.requisitionNo} · ` : ''}
+                              {blocker.title}
+                            </p>
+                            <p className="mt-0.5 text-xs text-slate-500">
+                              {blocker.requestedByName || 'Unknown requester'} · {blocker.statusLabel}
+                            </p>
+                            <p className="mt-1 text-xs font-medium text-amber-700">{blocker.reason}</p>
+                          </div>
+                          <p className="shrink-0 text-sm font-semibold text-slate-700">{formatMoney(blocker.amount)}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800">
+                      <CircleCheck size={16} className="mt-0.5 shrink-0" />
+                      <p>
+                        {closureCheck.totalRequisitions
+                          ? 'All requisitions are finished. This program can be closed.'
+                          : 'This program has no requisitions. It can be closed.'}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+                      <p className="font-semibold text-slate-800">After closing:</p>
+                      <ul className="mt-1 list-inside list-disc space-y-0.5">
+                        <li>No new requisitions can be raised on it.</li>
+                        <li>Its budget, structure and details become read-only.</li>
+                        <li>It moves to the Closed list. This can't be undone in the app.</li>
+                      </ul>
+                    </div>
+
+                    <div>
+                      <label className="form-label text-slate-900" htmlFor="close-program-note">
+                        Note <span className="font-normal text-slate-400">(optional)</span>
+                      </label>
+                      <input
+                        id="close-program-note"
+                        className="input"
+                        maxLength={500}
+                        value={closeNote}
+                        placeholder="e.g. 2026 programme year closed after final accountabilities"
+                        onChange={(event) => setCloseNote(event.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : null}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-slate-200 p-4">
+            <button
+              type="button"
+              className="btn btn-sm btn-light"
+              onClick={() => selectedProgram && runClosureCheck({ variables: { programId: selectedProgram.id } })}
+              disabled={checkingClosure || !selectedProgram}
+            >
+              {checkingClosure ? 'Checking…' : 'Check again'}
+            </button>
+            <div className="flex gap-2">
+              <button type="button" className="btn btn-sm btn-light" onClick={() => setCloseSheetOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary gap-1.5"
+                onClick={handleConfirmCloseProgram}
+                disabled={!closureCheck?.canClose || closingProgram || checkingClosure}
+              >
+                <Lock size={14} />
+                {closingProgram ? 'Closing…' : 'Close program'}
+              </button>
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <Sheet open={budgetUploadSheetOpen} onOpenChange={handleBudgetUploadSheetChange}>
         <SheetContent side="right" className="flex h-full w-full flex-col p-0 sm:max-w-[620px]">

@@ -26,6 +26,9 @@ export const GET_PROGRAMS = gql`
       programManagerId
       programManagerName
       status
+      closedAt
+      closedByName
+      closureNote
       type
       createdAt
       outcomes {
@@ -75,6 +78,63 @@ export const START_BUDGET_REVISION = gql`
     }
   }
 `;
+
+export const PROGRAM_CLOSURE_CHECK = gql`
+  query ProgramClosureCheck($programId: ID!) {
+    programClosureCheck(programId: $programId) {
+      programId
+      programName
+      alreadyClosed
+      canClose
+      totalRequisitions
+      closedRequisitions
+      rejectedRequisitions
+      blockers {
+        requisitionId
+        requisitionNo
+        title
+        status
+        statusLabel
+        accountabilityStatus
+        requestedByName
+        amount
+        reason
+      }
+    }
+  }
+`;
+
+export const CLOSE_PROGRAM = gql`
+  mutation CloseProgram($programId: ID!, $note: String) {
+    closeProgram(programId: $programId, note: $note) {
+      success
+      message
+    }
+  }
+`;
+
+export type ProgramClosureBlocker = {
+  requisitionId: string;
+  requisitionNo?: string | null;
+  title: string;
+  status: string;
+  statusLabel: string;
+  accountabilityStatus?: string | null;
+  requestedByName?: string | null;
+  amount: number;
+  reason: string;
+};
+
+export type ProgramClosureCheck = {
+  programId: string;
+  programName: string;
+  alreadyClosed: boolean;
+  canClose: boolean;
+  totalRequisitions: number;
+  closedRequisitions: number;
+  rejectedRequisitions: number;
+  blockers: ProgramClosureBlocker[];
+};
 
 export const GET_PROGRAM_MANAGERS = gql`
   query ProgramManagers {
@@ -203,7 +263,11 @@ export type ProgramRecord = {
   revisionTotals?: ProgramRevisionTotal[] | null;
   programManagerId?: string | null;
   programManagerName?: string | null;
+  /** 'active' or 'closed' */
   status: string;
+  closedAt?: string | null;
+  closedByName?: string | null;
+  closureNote?: string | null;
   type: 'Activity' | 'Admin';
   createdAt: string;
   outcomes: ProgramOutcome[];

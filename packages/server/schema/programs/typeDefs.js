@@ -88,10 +88,44 @@ const programsTypeDefs = `#graphql
     revisionTotals: [ProgramRevisionTotal!]
     programManagerId: ID
     programManagerName: String
+    "active or closed"
     status: String!
+    closedAt: String
+    closedByName: String
+    closureNote: String
     type: ProgramType!
     createdAt: String!
     outcomes: [ProgramOutcome!]!
+  }
+
+  "A requisition that still has to be finished before its program can be closed."
+  type ProgramClosureBlocker {
+    requisitionId: ID!
+    requisitionNo: String
+    title: String!
+    status: String!
+    "Status as shown to people (Accepted is shown as Approved, Approved as Authorized)."
+    statusLabel: String!
+    "Latest accountability status (Draft, Pending, Amend, Amended) or null when none has been submitted."
+    accountabilityStatus: String
+    requestedByName: String
+    amount: Float!
+    "What still has to happen, e.g. 'Accountability not submitted yet'."
+    reason: String!
+  }
+
+  "Whether a program can be closed, and what is stopping it if not."
+  type ProgramClosureCheck {
+    programId: ID!
+    programName: String!
+    alreadyClosed: Boolean!
+    canClose: Boolean!
+    totalRequisitions: Int!
+    "Requisitions whose accountability is closed."
+    closedRequisitions: Int!
+    "Rejected requisitions (never funded, nothing to account for)."
+    rejectedRequisitions: Int!
+    blockers: [ProgramClosureBlocker!]!
   }
 
   type ProgramMutationResponse {
@@ -210,6 +244,8 @@ const programsTypeDefs = `#graphql
   type Query {
     programs: [Program!]!
     programManagers: [ProgramManager!]!
+    "Check before closing: every requisition must be closed (accountability closed) or rejected."
+    programClosureCheck(programId: ID!): ProgramClosureCheck!
   }
 
   type Mutation {
@@ -220,6 +256,9 @@ const programsTypeDefs = `#graphql
     createProgramBudgetLine(input: CreateProgramBudgetLineInput!): ProgramBudgetLineMutationResponse!
     "Freeze the current figures as the current stage and move the program to the next review."
     startBudgetRevision(programId: ID!, budgetAmount: Float!, note: String): ProgramMutationResponse!
+
+    "Close a program at the end of the year (needs can_close_program). Refused while any requisition is unfinished."
+    closeProgram(programId: ID!, note: String): ProgramMutationResponse!
   }
 `;
 

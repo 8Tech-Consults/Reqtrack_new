@@ -10,6 +10,7 @@ import {
 } from 'react';
 
 import * as authHelper from '../_helpers';
+import { ACCOUNTABILITY_DRAFT_PREFIX, clearAllDrafts } from '@/utils/formDraftStore';
 import { type AuthModel, type UserModel } from '@/auth';
 import { MAIN_URL } from '@/config/urls';
 
@@ -336,7 +337,11 @@ const AuthProvider = ({ children }: PropsWithChildren) => {
     if (typeof window !== 'undefined') {
       const loginPath = '/auth/login';
       if (window.location.pathname !== loginPath) {
-        window.location.replace(loginPath);
+        // Don't leave unfinished accountabilities (and their attached documents) on a
+        // shared computer; wait for the browser storage to be cleared before leaving.
+        void clearAllDrafts(ACCOUNTABILITY_DRAFT_PREFIX).finally(() => window.location.replace(loginPath));
+      } else {
+        void clearAllDrafts(ACCOUNTABILITY_DRAFT_PREFIX);
       }
     }
   };

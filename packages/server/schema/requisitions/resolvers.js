@@ -407,6 +407,21 @@ const requisitionResolvers = {
         });
       }
 
+      // A closed program (end of year) takes no new or changed requisitions.
+      const [[targetProgram]] = await db.execute(
+        `SELECT name, status FROM programs WHERE id = ? AND deleted = 0 LIMIT 1`,
+        [programId]
+      );
+      if (!targetProgram) {
+        throw new GraphQLError('Program not found.', { extensions: { code: 'NOT_FOUND' } });
+      }
+      if (targetProgram.status === 'closed') {
+        throw new GraphQLError(
+          `"${targetProgram.name}" is closed, so requisitions can no longer be raised on it.`,
+          { extensions: { code: 'PROGRAM_CLOSED' } }
+        );
+      }
+
       let existing = null;
       let isOwner = true;
       if (id) {
@@ -623,11 +638,7 @@ const requisitionResolvers = {
             const [[program]] = await db
               .execute(`SELECT name FROM programs WHERE id = ? LIMIT 1`, [saved.program_id])
               .catch(() => [[null]]);
-            const financeIds = await notifyUsersWithRole({
-              roleName: 'Finance',
-              excludeUserId: userId,
-              ...notification,
-              email: {
+            const email = {
                 subject: `${notification.title}: ${saved.requisition_no}`,
                 template: {
                   heading: notification.title,
@@ -646,8 +657,14 @@ const requisitionResolvers = {
                   ],
                   ...(clientUrl ? { action: { label: 'Review requisition', url: `${clientUrl}/requisitions` } } : {}),
                 },
-              },
+              };
+            const financeIds = await notifyUsersWithRole({
+              roleName: 'Finance',
+              excludeUserId: userId,
+              ...notification,
+              email,
             });
+            // Anyone else who approves first (e.g. Super Admin): in-app only.
             await notifyUsersWithPermission({
               permissionKey: 'can_accept_requisitions',
               excludeUserId: userId,
@@ -770,11 +787,7 @@ const requisitionResolvers = {
             )
             .catch(() => [[null]]);
           const approverName = await getUserName(userId);
-          const coordinatorIds = await notifyUsersWithRole({
-            roleName: 'Country Coordinator',
-            excludeUserId: userId,
-            ...notification,
-            email: {
+          const email = {
               subject: `${notification.title}: ${current.requisition_no}`,
               template: {
                 heading: notification.title,
@@ -793,8 +806,14 @@ const requisitionResolvers = {
                 ],
                 ...(clientUrl ? { action: { label: 'Authorize requisition', url: `${clientUrl}/requisitions` } } : {}),
               },
-            },
+            };
+          const coordinatorIds = await notifyUsersWithRole({
+            roleName: 'Country Coordinator',
+            excludeUserId: userId,
+            ...notification,
+            email,
           });
+          // Anyone else who gives final authorization (e.g. Super Admin): in-app only.
           await notifyUsersWithPermission({
             permissionKey: 'can_approve_requisitions',
             excludeUserId: userId,
